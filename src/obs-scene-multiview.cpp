@@ -52,7 +52,12 @@ struct scene_tile {
 
 #define IDC_SWITCH 1001
 #define IDC_REFRESH 1002
+#define IDC_RESET 1003
 #define TIMER_RENDER 1
+
+/* 供热键线程投递到 UI 线程的自定义消息 */
+#define MV_MSG_TOGGLE (WM_APP + 11)
+#define MV_MSG_RESET (WM_APP + 12)
 
 /* 网格布局参数 */
 #define TILE_W 220
@@ -66,7 +71,11 @@ struct multiview_ctx {
 	HWND statusLabel = nullptr;
 	HWND switchBtn = nullptr;
 	HWND refreshBtn = nullptr;
+	HWND resetBtn = nullptr;
 	HWND gridHost = nullptr;
+	HWND dispatch = nullptr; /* 消息窗口：热键线程 -> UI 线程 */
+	obs_hotkey_id hkToggle = OBS_INVALID_HOTKEY_ID;
+	obs_hotkey_id hkReset = OBS_INVALID_HOTKEY_ID;
 
 	std::mutex mtx;
 	std::vector<scene_tile> tiles;
@@ -326,7 +335,9 @@ static void layout_tiles(multiview_ctx *ctx)
 	int w = cr.right - cr.left;
 	int h = cr.bottom - cr.top;
 	int top = 4;
-	SetWindowPos(ctx->statusLabel, nullptr, 6, top, w - 260, 24, SWP_NOZORDER);
+	SetWindowPos(ctx->statusLabel, nullptr, 8, top, w - 380, 24, SWP_NOZORDER);
+	SetWindowPos(ctx->resetBtn, nullptr, w - 280, top - 3, 80, 26,
+		     SWP_NOZORDER);
 	SetWindowPos(ctx->refreshBtn, nullptr, w - 190, top - 3, 80, 26,
 		     SWP_NOZORDER);
 	SetWindowPos(ctx->switchBtn, nullptr, w - 100, top - 3, 90, 26,
@@ -452,6 +463,33 @@ static void on_refresh(multiview_ctx *ctx)
 	rebuild_grid(ctx);
 }
 
+/* 重置：窗口回默认大小并居中、滚动归零、清除选中、重新枚举场景 */
+static void on_reset(multiview_ctx *ctx)
+{
+	if (!ctx->win)
+		return;
+	ctx->scrollPos = 0;
+	if (ctx->gridHost) {
+		SCROLLINFO si = {};
+		si.cbSize = sizeof(si);
+		si.fMask = SIF_POS;
+		si.nPos = 0;
+		SetScrollInfo(ctx->gridHost, SB_VERT, &si, TRUE);
+	}
+	/* 默认 1160x700，居中于当前显示器 */
+	int scrW = GetSystemMetrics(SM_CXSCREEN);
+	int scrH = GetSystemMetrics(SM_CYSCREEN);
+	int w = 1160, h = 700;
+	if (scrW < 1200)
+		w = scrW - 80;
+	if (scrH < 760)
+		h = scrH - 80;
+	SetWindowPos(ctx->win, HWND_TOP, (scrW - w) / 2, (scrH - h) / 2, w, h,
+		     SWP_SHOWWINDOW);
+	rebuild_grid(ctx);
+	SetWindowTextW(ctx->statusLabel, L"已重置面板");
+}
+
 static void on_switch(multiview_ctx *ctx)
 {
 	if (!ctx->selected)
@@ -465,6 +503,8 @@ static void on_switch(multiview_ctx *ctx)
 }
 
 static void close_window(multiview_ctx *ctx);
+static void hide_window(multiview_ctx *ctx);
+static void show_window(multiview_ctx *ctx);
 
 static LRESULT CALLBACK main_wndproc(HWND hwnd, UINT msg, WPARAM wParam,
 				     LPARAM lParam)
@@ -476,6 +516,8 @@ static LRESULT CALLBACK main_wndproc(HWND hwnd, UINT msg, WPARAM wParam,
 			on_switch(ctx);
 		else if (LOWORD(wParam) == IDC_REFRESH && ctx)
 			on_refresh(ctx);
+		else if (LOWORD(wParam) == IDC_RESET && ctx)
+			on_reset(ctx);
 		return 0;
 	case WM_SIZE:
 		if (ctx)
@@ -528,13 +570,15 @@ static LRESULT CALLBACK main_wndproc(HWND hwnd, UINT msg, WPARAM wParam,
 		}
 		return 0;
 	case WM_CLOSE:
+		/* 关闭按钮改为隐藏，便于热键随时唤回 */
 		if (ctx)
-			close_window(ctx); /* 先释放资源 */
-		DestroyWindow(hwnd);
+			hide_window(ctx);
 		return 0;
 	case WM_DESTROY:
-		if (ctx)
+		if (ctx) {
 			ctx->win = nullptr; /* 窗口已销毁 */
+			ctx->winOpen = false;
+		}
 		return 0;
 	}
 	return DefWindowProcW(hwnd, msg, wParam, lParam);
@@ -543,9 +587,12 @@ static LRESULT CALLBACK main_wndproc(HWND hwnd, UINT msg, WPARAM wParam,
 /* 打开/创建窗口 */
 static void open_window(multiview_ctx *ctx)
 {
-	if (ctx->winOpen)
+	if (ctx->win) { /* 已创建过：直接显示 */
+		ShowWindow(ctx->win, SW_SHOW);
+		SetForegroundWindow(ctx->win);
+		SetTimer(ctx->win, TIMER_RENDER, 300, nullptr);
 		return;
-	ctx->winOpen = true;
+	}
 
 	HINSTANCE inst = (HINSTANCE)GetModuleHandleW(nullptr);
 	ctx->font = CreateFontW(-15, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET,
@@ -560,14 +607,17 @@ static void open_window(multiview_ctx *ctx)
 				   WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
 				   CW_USEDEFAULT, CW_USEDEFAULT, 1160, 700,
 				   nullptr, nullptr, inst, nullptr);
-	if (!ctx->win) {
-		ctx->winOpen = false;
+	if (!ctx->win)
 		return;
-	}
+	ctx->winOpen = true;
 
 	ctx->statusLabel =
 		CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE, 6, 6,
 				600, 24, ctx->win, nullptr, inst, nullptr);
+	ctx->resetBtn = CreateWindowExW(0, L"BUTTON", L"重置",
+					WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+					0, 0, 80, 26, ctx->win,
+					(HMENU)IDC_RESET, inst, nullptr);
 	ctx->refreshBtn = CreateWindowExW(0, L"BUTTON", L"刷新",
 					  WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
 					  0, 0, 80, 26, ctx->win,
@@ -582,6 +632,7 @@ static void open_window(multiview_ctx *ctx)
 					inst, nullptr);
 
 	SetWindowFont(ctx->statusLabel, ctx->font, TRUE);
+	SetWindowFont(ctx->resetBtn, ctx->font, TRUE);
 	SetWindowFont(ctx->refreshBtn, ctx->font, TRUE);
 	SetWindowFont(ctx->switchBtn, ctx->font, TRUE);
 
@@ -589,6 +640,29 @@ static void open_window(multiview_ctx *ctx)
 	SetTimer(ctx->win, TIMER_RENDER, 300, nullptr);
 
 	ShowWindow(ctx->win, SW_SHOW);
+}
+
+/* 显示（已创建则只唤出） */
+static void show_window(multiview_ctx *ctx)
+{
+	open_window(ctx);
+}
+
+/* 隐藏：保留资源，停掉缩略图定时器，避免后台占用 */
+static void hide_window(multiview_ctx *ctx)
+{
+	if (!ctx->win)
+		return;
+	KillTimer(ctx->win, TIMER_RENDER);
+	ShowWindow(ctx->win, SW_HIDE);
+}
+
+static void toggle_window(multiview_ctx *ctx)
+{
+	if (ctx->win && IsWindowVisible(ctx->win))
+		hide_window(ctx);
+	else
+		show_window(ctx);
 }
 
 static void close_window(multiview_ctx *ctx)
@@ -614,6 +688,7 @@ static void close_window(multiview_ctx *ctx)
 	ctx->statusLabel = nullptr;
 	ctx->switchBtn = nullptr;
 	ctx->refreshBtn = nullptr;
+	ctx->resetBtn = nullptr;
 	ctx->gridHost = nullptr;
 }
 
@@ -623,6 +698,48 @@ static void open_multiview(void *data)
 {
 	multiview_ctx *ctx = (multiview_ctx *)data;
 	open_window(ctx);
+}
+
+/* 热键回调（热键线程）：只投递消息，窗口操作留给 UI 线程 */
+static void hotkey_toggle_cb(void *data, obs_hotkey_id id, obs_hotkey_t *hotkey,
+			     bool pressed)
+{
+	UNUSED_PARAMETER(id);
+	UNUSED_PARAMETER(hotkey);
+	multiview_ctx *ctx = (multiview_ctx *)data;
+	if (pressed && ctx && ctx->dispatch)
+		PostMessageW(ctx->dispatch, MV_MSG_TOGGLE, 0, 0);
+}
+
+static void hotkey_reset_cb(void *data, obs_hotkey_id id, obs_hotkey_t *hotkey,
+			    bool pressed)
+{
+	UNUSED_PARAMETER(id);
+	UNUSED_PARAMETER(hotkey);
+	multiview_ctx *ctx = (multiview_ctx *)data;
+	if (pressed && ctx && ctx->dispatch)
+		PostMessageW(ctx->dispatch, MV_MSG_RESET, 0, 0);
+}
+
+/* 消息窗口：把热键请求转到 UI 线程执行 */
+static LRESULT CALLBACK dispatch_wndproc(HWND hwnd, UINT msg, WPARAM wParam,
+					 LPARAM lParam)
+{
+	UNUSED_PARAMETER(hwnd);
+	UNUSED_PARAMETER(wParam);
+	UNUSED_PARAMETER(lParam);
+	multiview_ctx *ctx = g_ctx;
+	if (ctx) {
+		if (msg == MV_MSG_TOGGLE)
+			toggle_window(ctx);
+		else if (msg == MV_MSG_RESET) {
+			if (!ctx->win)
+				open_window(ctx);
+			if (ctx->win)
+				on_reset(ctx);
+		}
+	}
+	return 0;
 }
 
 bool multiview_module_load(void)
@@ -654,23 +771,49 @@ bool multiview_module_load(void)
 		wg.lpszClassName = L"MV_Grid";
 		RegisterClassW(&wg);
 	}
+	if (!GetClassInfoExW(inst, L"MV_Dispatch", &tmp)) {
+		WNDCLASSW wd = {};
+		wd.lpfnWndProc = dispatch_wndproc;
+		wd.hInstance = inst;
+		wd.lpszClassName = L"MV_Dispatch";
+		RegisterClassW(&wd);
+	}
 
 	g_ctx = new multiview_ctx();
+	/* 常驻消息窗口，供热键线程投递 */
+	g_ctx->dispatch = CreateWindowExW(0, L"MV_Dispatch", L"", 0, 0, 0, 0, 0,
+					  HWND_MESSAGE, nullptr, inst, nullptr);
+
 	obs_frontend_add_tools_menu_item("多视图场景切换（动态网格）", open_multiview,
 					 g_ctx);
+
+	/* 前端热键：显示/隐藏、重置 */
+	g_ctx->hkToggle = obs_hotkey_register_frontend(
+		"obs-pdf-presenter.multiview_toggle",
+		obs_module_text("Hotkey.MultiviewToggle"), hotkey_toggle_cb, g_ctx);
+	g_ctx->hkReset = obs_hotkey_register_frontend(
+		"obs-pdf-presenter.multiview_reset",
+		obs_module_text("Hotkey.MultiviewReset"), hotkey_reset_cb, g_ctx);
 	return true;
 }
 
 void multiview_module_unload(void)
 {
 	if (g_ctx) {
+		if (g_ctx->hkToggle != OBS_INVALID_HOTKEY_ID)
+			obs_hotkey_unregister(g_ctx->hkToggle);
+		if (g_ctx->hkReset != OBS_INVALID_HOTKEY_ID)
+			obs_hotkey_unregister(g_ctx->hkReset);
 		close_window(g_ctx);
 		if (g_ctx->win)
 			DestroyWindow(g_ctx->win);
+		if (g_ctx->dispatch)
+			DestroyWindow(g_ctx->dispatch);
 		delete g_ctx;
 		g_ctx = nullptr;
 	}
 	UnregisterClassW(L"MV_Window", (HINSTANCE)GetModuleHandleW(nullptr));
 	UnregisterClassW(L"MV_Tile", (HINSTANCE)GetModuleHandleW(nullptr));
 	UnregisterClassW(L"MV_Grid", (HINSTANCE)GetModuleHandleW(nullptr));
+	UnregisterClassW(L"MV_Dispatch", (HINSTANCE)GetModuleHandleW(nullptr));
 }
