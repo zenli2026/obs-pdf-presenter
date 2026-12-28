@@ -346,6 +346,9 @@ static void video_tick(void *data, float seconds)
 	}
 }
 
+static void toggle_autoplay(struct pdf_source *s);
+static void restart_playback(struct pdf_source *s);
+
 static void hotkey_next(void *data, obs_hotkey_id id, obs_hotkey_t *hotkey,
 			bool pressed)
 {
