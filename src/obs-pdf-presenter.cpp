@@ -530,6 +530,7 @@ static void media_play_pause(void *data, bool pause)
 {
 	struct pdf_source *s = (struct pdf_source *)data;
 	s->autoplay = !pause;
+	s->acc = 0;
 	obs_data_set_bool(s->settings, "autoplay", !pause);
 	obs_source_update(s->source, s->settings);
 }
@@ -537,6 +538,7 @@ static void media_play_pause(void *data, bool pause)
 static void media_restart(void *data)
 {
 	struct pdf_source *s = (struct pdf_source *)data;
+	s->acc = 0;
 	obs_data_set_int(s->settings, "page", 1);
 	obs_source_update(s->source, s->settings);
 }
@@ -545,7 +547,9 @@ static void media_stop(void *data)
 {
 	struct pdf_source *s = (struct pdf_source *)data;
 	s->autoplay = false;
+	s->acc = 0;
 	obs_data_set_bool(s->settings, "autoplay", false);
+	obs_data_set_int(s->settings, "page", 1);
 	obs_source_update(s->source, s->settings);
 }
 
@@ -559,21 +563,53 @@ static void media_previous(void *data)
 	advance((struct pdf_source *)data, -1);
 }
 
+/* 进度条口径：每页当作 1 秒（1000ms），这样拖动进度条就是按页跳转 */
 static int64_t media_get_duration(void *data)
 {
-	UNUSED_PARAMETER(data);
-	return 0; // 与原生图像幻灯片一致：不提供时长，控制条显示“- / -”
+	struct pdf_source *s = (struct pdf_source *)data;
+	if (s->pageCount <= 0)
+		return 0;
+	return (int64_t)s->pageCount * 1000;
 }
 
 static int64_t media_get_time(void *data)
 {
-	UNUSED_PARAMETER(data);
-	return 0;
+	struct pdf_source *s = (struct pdf_source *)data;
+	if (s->pageCount <= 0 || s->curPage < 1)
+		return 0;
+	int64_t base = (int64_t)(s->curPage - 1) * 1000;
+	/* 自动播放时把页内停留进度也算进去，进度条连续走动 */
+	if (s->autoplay && s->interval > 0) {
+		float f = s->acc / (float)s->interval;
+		if (f < 0.0f)
+			f = 0.0f;
+		if (f > 1.0f)
+			f = 1.0f;
+		base += (int64_t)(f * 1000.0f);
+	}
+	return base;
+}
+
+static void media_set_time(void *data, int64_t miliseconds)
+{
+	struct pdf_source *s = (struct pdf_source *)data;
+	if (s->pageCount <= 0)
+		return;
+	int page = (int)(miliseconds / 1000) + 1;
+	if (page < 1)
+		page = 1;
+	if (page > s->pageCount)
+		page = s->pageCount;
+	s->acc = 0;
+	obs_data_set_int(s->settings, "page", page);
+	obs_source_update(s->source, s->settings);
 }
 
 static enum obs_media_state media_get_state(void *data)
 {
 	struct pdf_source *s = (struct pdf_source *)data;
+	if (!s->doc || s->pageCount <= 0)
+		return OBS_MEDIA_STATE_STOPPED;
 	return s->autoplay ? OBS_MEDIA_STATE_PLAYING : OBS_MEDIA_STATE_PAUSED;
 }
 
@@ -768,6 +804,7 @@ bool obs_module_load(void)
 	source_info.media_previous = media_previous;
 	source_info.media_get_duration = media_get_duration;
 	source_info.media_get_time = media_get_time;
+	source_info.media_set_time = media_set_time;
 	source_info.media_get_state = media_get_state;
 
 	obs_register_source(&source_info);
