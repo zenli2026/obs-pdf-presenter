@@ -32,6 +32,8 @@
 #define ID_CTRL_PREV 1001
 #define ID_CTRL_NEXT 1002
 #define ID_CTRL_CLOSE 1003
+#define ID_CTRL_PLAY 1004
+#define ID_CTRL_RESTART 1005
 
 OBS_DECLARE_MODULE()
 OBS_MODULE_USE_DEFAULT_LOCALE(PLUGIN_NAME, "zh-CN")
@@ -174,6 +176,7 @@ struct pdf_source;
 struct ctrl_window {
 	HWND hwnd = nullptr;
 	HWND label = nullptr;
+	HWND playBtn = nullptr;
 	std::thread thd;
 	pdf_source *src = nullptr;
 	bool active = false;
@@ -280,6 +283,8 @@ static void render_page(struct pdf_source *s, int page)
 	     s->pageCount, pw, ph, dw, dh);
 }
 
+static void open_ctrl_window(struct pdf_source *s);
+
 static void load_document(struct pdf_source *s)
 {
 	if (s->doc) {
@@ -310,6 +315,10 @@ static void load_document(struct pdf_source *s)
 	s->pageCount = pFPDF_GetPageCount(s->doc);
 	blog(LOG_INFO, "[pdf-presenter] 已载入 %s（%d 页）", path.c_str(),
 	     s->pageCount);
+
+	/* 载入成功后自动弹出页数/翻页控制窗（用户可自行关闭） */
+	if (s->pageCount > 0 && !s->cw)
+		open_ctrl_window(s);
 }
 
 /* 翻页并应用（改设置后触发 update 统一重渲染） */
@@ -457,6 +466,26 @@ static void advance_on_ui(struct pdf_source *s, int delta)
 	obs_queue_task(OBS_TASK_UI, advance_job_run, j, false);
 }
 
+/* 播放类动作：从控制窗线程调度到 OBS UI 线程执行 */
+struct action_job {
+	struct pdf_source *s;
+	int what; /* 0=播放/暂停切换  1=重新播放 */
+};
+static void action_job_run(void *param)
+{
+	struct action_job *j = (struct action_job *)param;
+	if (j->what == 0)
+		toggle_autoplay(j->s);
+	else
+		restart_playback(j->s);
+	delete j;
+}
+static void action_on_ui(struct pdf_source *s, int what)
+{
+	struct action_job *j = new struct action_job{s, what};
+	obs_queue_task(OBS_TASK_UI, action_job_run, j, false);
+}
+
 static LRESULT CALLBACK ctrl_wndproc(HWND hwnd, UINT msg, WPARAM wParam,
 				     LPARAM lParam)
 {
@@ -473,6 +502,14 @@ static LRESULT CALLBACK ctrl_wndproc(HWND hwnd, UINT msg, WPARAM wParam,
 			if (cw)
 				advance_on_ui(cw->src, 1);
 			return 0;
+		case ID_CTRL_PLAY:
+			if (cw)
+				action_on_ui(cw->src, 0);
+			return 0;
+		case ID_CTRL_RESTART:
+			if (cw)
+				action_on_ui(cw->src, 1);
+			return 0;
 		case ID_CTRL_CLOSE:
 			if (cw)
 				cw->active = false;
@@ -486,13 +523,18 @@ static LRESULT CALLBACK ctrl_wndproc(HWND hwnd, UINT msg, WPARAM wParam,
 			cw->total = (int)(intptr_t)lParam;
 			if (cw->label) {
 				char tmp[64];
-				snprintf(tmp, sizeof(tmp), "%d / %d ", cw->page,
-					 cw->total);
-				std::wstring ws = utf8_to_wide(tmp);
-				ws += L"\x9875"; // 页
-				SetWindowTextW(cw->label, ws.c_str());
+				snprintf(tmp, sizeof(tmp), "第 %d 页 / 共 %d 页",
+					 cw->page, cw->total);
+				SetWindowTextW(cw->label, utf8_to_wide(tmp).c_str());
 			}
+			if (cw->playBtn && cw->src)
+				SetWindowTextW(cw->playBtn,
+					       cw->src->autoplay ? L"暂停" : L"播放");
 		}
+		return 0;
+	case WM_LBUTTONDOWN: /* 整条可拖动 */
+		ReleaseCapture();
+		SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION, 0);
 		return 0;
 	case WM_DESTROY:
 		PostQuitMessage(0);
@@ -522,7 +564,7 @@ static void ctrl_window_run(struct pdf_source *s)
 
 	DWORD exstyle = WS_EX_TOPMOST | WS_EX_TOOLWINDOW;
 	HWND hwnd = CreateWindowExW(exstyle, cls, title.c_str(),
-				    WS_POPUP | WS_VISIBLE, 120, 120, 214, 36,
+				    WS_POPUP | WS_VISIBLE, 120, 120, 400, 40,
 				    nullptr, nullptr, inst, nullptr);
 	if (!hwnd)
 		return;
@@ -533,26 +575,36 @@ static void ctrl_window_run(struct pdf_source *s)
 				 DEFAULT_CHARSET, 0, 0, 0, 0, L"Microsoft YaHei UI");
 	HWND prev = CreateWindowExW(0, L"BUTTON", L"<",
 				    WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 2, 2,
-				    44, 32, hwnd, (HMENU)ID_CTRL_PREV, inst,
+				    40, 36, hwnd, (HMENU)ID_CTRL_PREV, inst,
 				    nullptr);
-	HWND label = CreateWindowExW(0, L"STATIC", L"0 / 0",
+	HWND label = CreateWindowExW(0, L"STATIC", L"第 0 页 / 共 0 页",
 				     WS_CHILD | WS_VISIBLE | SS_CENTER |
 					     SS_CENTERIMAGE,
-				     48, 2, 88, 32, hwnd, nullptr, inst,
-				     nullptr);
+				     46, 2, 148, 36, hwnd, nullptr, inst, nullptr);
 	HWND next = CreateWindowExW(0, L"BUTTON", L">",
-				    WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 138,
-				    2, 44, 32, hwnd, (HMENU)ID_CTRL_NEXT, inst,
+				    WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 196,
+				    2, 40, 36, hwnd, (HMENU)ID_CTRL_NEXT, inst,
 				    nullptr);
+	HWND play = CreateWindowExW(0, L"BUTTON", L"播放",
+				    WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 240,
+				    2, 56, 36, hwnd, (HMENU)ID_CTRL_PLAY, inst,
+				    nullptr);
+	HWND restart = CreateWindowExW(0, L"BUTTON", L"重播",
+				       WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+				       300, 2, 56, 36, hwnd,
+				       (HMENU)ID_CTRL_RESTART, inst, nullptr);
 	HWND close = CreateWindowExW(0, L"BUTTON", L"x",
-				     WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 184,
-				     2, 28, 32, hwnd, (HMENU)ID_CTRL_CLOSE,
+				     WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 360,
+				     2, 36, 36, hwnd, (HMENU)ID_CTRL_CLOSE,
 				     inst, nullptr);
 	SendMessageW(prev, WM_SETFONT, (WPARAM)font, TRUE);
 	SendMessageW(label, WM_SETFONT, (WPARAM)font, TRUE);
 	SendMessageW(next, WM_SETFONT, (WPARAM)font, TRUE);
+	SendMessageW(play, WM_SETFONT, (WPARAM)font, TRUE);
+	SendMessageW(restart, WM_SETFONT, (WPARAM)font, TRUE);
 	SendMessageW(close, WM_SETFONT, (WPARAM)font, TRUE);
 	cw->label = label;
+	cw->playBtn = play;
 
 	PostMessageW(hwnd, WM_CTRL_REFRESH, (WPARAM)(intptr_t)s->curPage,
 		     (LPARAM)(intptr_t)s->pageCount);
@@ -602,92 +654,23 @@ static bool ctrl_btn(obs_properties_t *props, obs_property_t *prop, void *data)
 	return true; // 刷新属性，更新按钮文字
 }
 
-/* ============ OBS「可控制媒体源」接口：让画布上出现原生播放控制条 ============ */
-static void media_play_pause(void *data, bool pause)
+/* ============ 播放控制（由悬浮控制窗调用） ============
+ * 说明：按用户要求不再提供 OBS 原生媒体控制条（进度条没意义），
+ * 页数信息与播放/暂停、重播全部放在悬浮控制窗里显示。 */
+static void toggle_autoplay(struct pdf_source *s)
 {
-	struct pdf_source *s = (struct pdf_source *)data;
-	s->autoplay = !pause;
+	s->autoplay = !s->autoplay;
 	s->acc = 0;
-	obs_data_set_bool(s->settings, "autoplay", !pause);
+	obs_data_set_bool(s->settings, "autoplay", s->autoplay);
 	obs_source_update(s->source, s->settings);
 }
 
-static void media_restart(void *data)
+static void restart_playback(struct pdf_source *s)
 {
-	struct pdf_source *s = (struct pdf_source *)data;
 	s->acc = 0;
 	obs_data_set_int(s->settings, "page", 1);
+	obs_data_set_bool(s->settings, "autoplay", true);
 	obs_source_update(s->source, s->settings);
-}
-
-static void media_stop(void *data)
-{
-	struct pdf_source *s = (struct pdf_source *)data;
-	s->autoplay = false;
-	s->acc = 0;
-	obs_data_set_bool(s->settings, "autoplay", false);
-	obs_data_set_int(s->settings, "page", 1);
-	obs_source_update(s->source, s->settings);
-}
-
-static void media_next(void *data)
-{
-	advance((struct pdf_source *)data, 1);
-}
-
-static void media_previous(void *data)
-{
-	advance((struct pdf_source *)data, -1);
-}
-
-/* 进度条口径：每页当作 1 秒（1000ms），这样拖动进度条就是按页跳转 */
-static int64_t media_get_duration(void *data)
-{
-	struct pdf_source *s = (struct pdf_source *)data;
-	if (s->pageCount <= 0)
-		return 0;
-	return (int64_t)s->pageCount * 1000;
-}
-
-static int64_t media_get_time(void *data)
-{
-	struct pdf_source *s = (struct pdf_source *)data;
-	if (s->pageCount <= 0 || s->curPage < 1)
-		return 0;
-	int64_t base = (int64_t)(s->curPage - 1) * 1000;
-	/* 自动播放时把页内停留进度也算进去，进度条连续走动 */
-	if (s->autoplay && s->interval > 0) {
-		float f = s->acc / (float)s->interval;
-		if (f < 0.0f)
-			f = 0.0f;
-		if (f > 1.0f)
-			f = 1.0f;
-		base += (int64_t)(f * 1000.0f);
-	}
-	return base;
-}
-
-static void media_set_time(void *data, int64_t miliseconds)
-{
-	struct pdf_source *s = (struct pdf_source *)data;
-	if (s->pageCount <= 0)
-		return;
-	int page = (int)(miliseconds / 1000) + 1;
-	if (page < 1)
-		page = 1;
-	if (page > s->pageCount)
-		page = s->pageCount;
-	s->acc = 0;
-	obs_data_set_int(s->settings, "page", page);
-	obs_source_update(s->source, s->settings);
-}
-
-static enum obs_media_state media_get_state(void *data)
-{
-	struct pdf_source *s = (struct pdf_source *)data;
-	if (!s->doc || s->pageCount <= 0)
-		return OBS_MEDIA_STATE_STOPPED;
-	return s->autoplay ? OBS_MEDIA_STATE_PLAYING : OBS_MEDIA_STATE_PAUSED;
 }
 
 static bool next_btn(obs_properties_t *props, obs_property_t *prop, void *data)
@@ -869,7 +852,7 @@ bool obs_module_load(void)
 
 	source_info.id = "obs_pdf_presenter_source";
 	source_info.type = OBS_SOURCE_TYPE_INPUT;
-	source_info.output_flags = OBS_SOURCE_VIDEO | OBS_SOURCE_CONTROLLABLE_MEDIA;
+	source_info.output_flags = OBS_SOURCE_VIDEO;
 	source_info.get_name = get_name;
 	source_info.create = create;
 	source_info.destroy = destroy;
@@ -881,15 +864,15 @@ bool obs_module_load(void)
 	source_info.video_render = video_render;
 	source_info.video_tick = video_tick;
 
-	source_info.media_play_pause = media_play_pause;
-	source_info.media_restart = media_restart;
-	source_info.media_stop = media_stop;
-	source_info.media_next = media_next;
-	source_info.media_previous = media_previous;
-	source_info.media_get_duration = media_get_duration;
-	source_info.media_get_time = media_get_time;
-	source_info.media_set_time = media_set_time;
-	source_info.media_get_state = media_get_state;
+	source_info.media_play_pause = nullptr;
+	source_info.media_restart = nullptr;
+	source_info.media_stop = nullptr;
+	source_info.media_next = nullptr;
+	source_info.media_previous = nullptr;
+	source_info.media_get_duration = nullptr;
+	source_info.media_get_time = nullptr;
+	source_info.media_set_time = nullptr;
+	source_info.media_get_state = nullptr;
 
 	obs_register_source(&source_info);
 	registered = true;
