@@ -565,41 +565,63 @@ static void ctrl_window_run(struct pdf_source *s)
 	const char *nm = obs_source_get_name(s->source);
 	title += utf8_to_wide(nm ? nm : "");
 
+	/* 按系统 DPI 缩放，避免高分屏上控制条小到看不清 */
+	int dpi = 96;
+	HDC screen = GetDC(nullptr);
+	if (screen) {
+		dpi = GetDeviceCaps(screen, LOGPIXELSX);
+		ReleaseDC(nullptr, screen);
+	}
+	if (dpi <= 0)
+		dpi = 96;
+	auto S = [dpi](int v) { return MulDiv(v, dpi, 96); };
+
+	int W = S(460), H = S(52);
+	int sw = GetSystemMetrics(SM_CXSCREEN);
+	int sh = GetSystemMetrics(SM_CYSCREEN);
+	int px = sw / 2 - W / 2;
+	int py = sh - H - S(120); /* 屏幕下方居中，避开任务栏 */
+	if (px < S(20))
+		px = S(20);
+	if (py < S(20))
+		py = S(20);
+
 	DWORD exstyle = WS_EX_TOPMOST | WS_EX_TOOLWINDOW;
 	HWND hwnd = CreateWindowExW(exstyle, cls, title.c_str(),
-				    WS_POPUP | WS_VISIBLE, 120, 120, 400, 40,
-				    nullptr, nullptr, inst, nullptr);
+				    WS_POPUP | WS_VISIBLE, px, py, W, H, nullptr,
+				    nullptr, inst, nullptr);
 	if (!hwnd)
 		return;
 	SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)cw);
 	cw->hwnd = hwnd;
 
-	HFONT font = CreateFontW(-16, 0, 0, 0, FW_BOLD, 0, 0, 0,
+	HFONT font = CreateFontW(-S(22), 0, 0, 0, FW_BOLD, 0, 0, 0,
 				 DEFAULT_CHARSET, 0, 0, 0, 0, L"Microsoft YaHei UI");
-	HWND prev = CreateWindowExW(0, L"BUTTON", L"<",
-				    WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 2, 2,
-				    40, 36, hwnd, (HMENU)ID_CTRL_PREV, inst,
-				    nullptr);
+	HWND prev = CreateWindowExW(
+		0, L"BUTTON", L"<", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+		S(2), S(2), S(46), S(48), hwnd, (HMENU)ID_CTRL_PREV, inst,
+		nullptr);
 	HWND label = CreateWindowExW(0, L"STATIC", L"第 0 页 / 共 0 页",
 				     WS_CHILD | WS_VISIBLE | SS_CENTER |
 					     SS_CENTERIMAGE,
-				     46, 2, 148, 36, hwnd, nullptr, inst, nullptr);
-	HWND next = CreateWindowExW(0, L"BUTTON", L">",
-				    WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 196,
-				    2, 40, 36, hwnd, (HMENU)ID_CTRL_NEXT, inst,
-				    nullptr);
+				     S(50), S(2), S(200), S(48), hwnd, nullptr, inst,
+				     nullptr);
+	HWND next = CreateWindowExW(
+		0, L"BUTTON", L">", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+		S(252), S(2), S(46), S(48), hwnd, (HMENU)ID_CTRL_NEXT, inst,
+		nullptr);
 	HWND play = CreateWindowExW(0, L"BUTTON", L"播放",
-				    WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 240,
-				    2, 56, 36, hwnd, (HMENU)ID_CTRL_PLAY, inst,
-				    nullptr);
+				    WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+				    S(302), S(2), S(60), S(48), hwnd,
+				    (HMENU)ID_CTRL_PLAY, inst, nullptr);
 	HWND restart = CreateWindowExW(0, L"BUTTON", L"重播",
 				       WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-				       300, 2, 56, 36, hwnd,
+				       S(366), S(2), S(62), S(48), hwnd,
 				       (HMENU)ID_CTRL_RESTART, inst, nullptr);
 	HWND close = CreateWindowExW(0, L"BUTTON", L"x",
-				     WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 360,
-				     2, 36, 36, hwnd, (HMENU)ID_CTRL_CLOSE,
-				     inst, nullptr);
+				     WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+				     S(432), S(2), S(24), S(48), hwnd,
+				     (HMENU)ID_CTRL_CLOSE, inst, nullptr);
 	SendMessageW(prev, WM_SETFONT, (WPARAM)font, TRUE);
 	SendMessageW(label, WM_SETFONT, (WPARAM)font, TRUE);
 	SendMessageW(next, WM_SETFONT, (WPARAM)font, TRUE);
@@ -674,6 +696,70 @@ static void restart_playback(struct pdf_source *s)
 	obs_data_set_int(s->settings, "page", 1);
 	obs_data_set_bool(s->settings, "autoplay", true);
 	obs_source_update(s->source, s->settings);
+}
+
+/* ============ OBS「可控制媒体源」接口 ============
+ * 用户要求：保留画布上那条原生控制菜单（播放/暂停、重播、上一页/下一页），
+ * 但不要进度条、要显示"第几页 / 共多少页"。
+ * 做法：duration 恒返回 0 → OBS 把进度滑杆置灰不可拖动（等于没有进度条），
+ * 控制菜单里的按钮照常可用；页码显示由悬浮控制窗给出。 */
+static void media_play_pause(void *data, bool pause)
+{
+	struct pdf_source *s = (struct pdf_source *)data;
+	if (s->autoplay == !pause)
+		return;
+	toggle_autoplay(s);
+}
+
+static void media_restart(void *data)
+{
+	restart_playback((struct pdf_source *)data);
+}
+
+static void media_stop(void *data)
+{
+	struct pdf_source *s = (struct pdf_source *)data;
+	s->autoplay = false;
+	s->acc = 0;
+	obs_data_set_bool(s->settings, "autoplay", false);
+	obs_data_set_int(s->settings, "page", 1);
+	obs_source_update(s->source, s->settings);
+}
+
+static void media_next(void *data)
+{
+	advance((struct pdf_source *)data, 1);
+}
+
+static void media_previous(void *data)
+{
+	advance((struct pdf_source *)data, -1);
+}
+
+static int64_t media_get_duration(void *data)
+{
+	UNUSED_PARAMETER(data);
+	return 0; /* 0 = 不可定位，OBS 自动把进度滑杆置灰 */
+}
+
+static int64_t media_get_time(void *data)
+{
+	UNUSED_PARAMETER(data);
+	return 0;
+}
+
+static void media_set_time(void *data, int64_t miliseconds)
+{
+	UNUSED_PARAMETER(data);
+	UNUSED_PARAMETER(miliseconds);
+}
+
+static enum obs_media_state media_get_state(void *data)
+{
+	struct pdf_source *s = (struct pdf_source *)data;
+	if (!s->doc || s->pageCount <= 0)
+		return OBS_MEDIA_STATE_STOPPED;
+	return s->autoplay ? OBS_MEDIA_STATE_PLAYING : OBS_MEDIA_STATE_PAUSED;
 }
 
 static bool next_btn(obs_properties_t *props, obs_property_t *prop, void *data)
@@ -768,6 +854,14 @@ static obs_properties_t *get_properties(void *data)
 {
 	struct pdf_source *s = (struct pdf_source *)data;
 	obs_properties_t *props = obs_properties_create();
+	/* 页码信息（只读）：属性面板顶部直接显示"第几页 / 共多少页" */
+	if (s) {
+		char info[128];
+		snprintf(info, sizeof(info), "当前第 %d 页 / 共 %d 页",
+			 s->curPage > 0 ? s->curPage : 1,
+			 s->pageCount > 0 ? s->pageCount : 0);
+		obs_properties_add_text(props, "pageinfo", info, OBS_TEXT_INFO);
+	}
 	obs_properties_add_path(props, "file", obs_module_text("File"),
 				OBS_PATH_FILE, "PDF (*.pdf)", nullptr);
 	obs_properties_add_int(props, "page", obs_module_text("Page"), 1, 100000, 1);
@@ -855,7 +949,7 @@ bool obs_module_load(void)
 
 	source_info.id = "obs_pdf_presenter_source";
 	source_info.type = OBS_SOURCE_TYPE_INPUT;
-	source_info.output_flags = OBS_SOURCE_VIDEO;
+	source_info.output_flags = OBS_SOURCE_VIDEO | OBS_SOURCE_CONTROLLABLE_MEDIA;
 	source_info.get_name = get_name;
 	source_info.create = create;
 	source_info.destroy = destroy;
@@ -867,15 +961,15 @@ bool obs_module_load(void)
 	source_info.video_render = video_render;
 	source_info.video_tick = video_tick;
 
-	source_info.media_play_pause = nullptr;
-	source_info.media_restart = nullptr;
-	source_info.media_stop = nullptr;
-	source_info.media_next = nullptr;
-	source_info.media_previous = nullptr;
-	source_info.media_get_duration = nullptr;
-	source_info.media_get_time = nullptr;
-	source_info.media_set_time = nullptr;
-	source_info.media_get_state = nullptr;
+	source_info.media_play_pause = media_play_pause;
+	source_info.media_restart = media_restart;
+	source_info.media_stop = media_stop;
+	source_info.media_next = media_next;
+	source_info.media_previous = media_previous;
+	source_info.media_get_duration = media_get_duration;
+	source_info.media_get_time = media_get_time;
+	source_info.media_set_time = media_set_time;
+	source_info.media_get_state = media_get_state;
 
 	obs_register_source(&source_info);
 	registered = true;
