@@ -981,10 +981,39 @@ static void update_page_overlay()
 				if (!s->isVisible())
 					continue;
 				const QPoint g = s->mapToGlobal(QPoint(0, 0));
+				QWidget *par = s->parentWidget();
+				QString txt;
+				if (par) {
+					const QList<QLabel *> pl =
+						par->findChildren<QLabel *>();
+					for (QLabel *l : pl) {
+						if (l->isVisible() && !l->text().isEmpty()) {
+							txt += l->text() + QStringLiteral("|");
+						}
+					}
+				}
 				blog(LOG_INFO,
-				     "[pdf-presenter]   slider %dx%d @%d,%d class=%s",
+				     "[pdf-presenter]   slider %dx%d @%d,%d class=%s obj=%s parent=%s lbl=%s",
 				     s->width(), s->height(), g.x(), g.y(),
-				     s->metaObject()->className());
+				     s->metaObject()->className(),
+				     s->objectName().toUtf8().constData(),
+				     par ? par->metaObject()->className() : "?",
+				     txt.toUtf8().constData());
+			}
+			int cnt = 0;
+			for (QLabel *l : mw->findChildren<QLabel *>()) {
+				if (!l->isVisible())
+					continue;
+				const QString t = l->text();
+				if (!t.contains(QLatin1Char(':')) &&
+				    !t.contains(QLatin1Char('/')))
+					continue;
+				const QPoint g = l->mapToGlobal(QPoint(0, 0));
+				blog(LOG_INFO,
+				     "[pdf-presenter]   label '%s' @%d,%d",
+				     t.toUtf8().constData(), g.x(), g.y());
+				if (++cnt > 15)
+					break;
 			}
 		}
 		if (g_page_label)
