@@ -931,6 +931,43 @@ static bool looks_like_time(const QString &t)
 
 static void start_page_overlay();
 
+/* 找 OBS 媒体控制条（MediaControls）里那根进度滑杆 */
+static QSlider *find_media_slider(QWidget *mw)
+{
+	const QList<QSlider *> sliders = mw->findChildren<QSlider *>();
+	/* 1) 首选：父容器类名就是 MediaControls */
+	for (QSlider *s : sliders) {
+		if (!s->isVisible())
+			continue;
+		QWidget *par = s->parentWidget();
+		if (!par)
+			continue;
+		if (strcmp(par->metaObject()->className(),
+			   "MediaControls") == 0)
+			return s;
+	}
+	/* 2) 兜底：与左端时间标签同一行且横向的滑杆 */
+	QLabel *timeLbl = nullptr;
+	for (QLabel *l : mw->findChildren<QLabel *>()) {
+		if (l->isVisible() && looks_like_time(l->text())) {
+			timeLbl = l;
+			break;
+		}
+	}
+	if (!timeLbl)
+		return nullptr;
+	const QPoint tc = timeLbl->mapTo(mw, timeLbl->rect().center());
+	for (QSlider *s : sliders) {
+		if (!s->isVisible() || s->width() < s->height() * 2 ||
+		    s->width() < 40)
+			continue;
+		const QPoint c = s->mapTo(mw, s->rect().center());
+		if (qAbs(c.y() - tc.y()) <= 20)
+			return s;
+	}
+	return nullptr;
+}
+
 static void update_page_overlay()
 {
 	if (!g_page_timer)
@@ -940,82 +977,9 @@ static void update_page_overlay()
 		return;
 	QWidget *mw = (QWidget *)mwin;
 
-	/* 1) 找控制条上那个时间标签 */
-	QLabel *timeLbl = nullptr;
-	const QList<QLabel *> labels = mw->findChildren<QLabel *>();
-	for (QLabel *l : labels) {
-		if (!l->isVisible())
-			continue;
-		if (looks_like_time(l->text())) {
-			timeLbl = l;
-			break;
-		}
-	}
-
-	/* 2) 与之同一行、横向的那根滑杆就是进度条 */
-	QSlider *sl = nullptr;
-	if (timeLbl) {
-		const QPoint tc = timeLbl->mapTo(mw, timeLbl->rect().center());
-		const QList<QSlider *> sliders = mw->findChildren<QSlider *>();
-		for (QSlider *s : sliders) {
-			if (!s->isVisible())
-				continue;
-			if (s->width() < s->height() * 2 || s->width() < 40)
-				continue; /* 竖向音量推子之类 */
-			const QPoint c = s->mapTo(mw, s->rect().center());
-			if (qAbs(c.y() - tc.y()) <= 20) {
-				sl = s;
-				break;
-			}
-		}
-	}
+	QSlider *sl = find_media_slider(mw);
 
 	if (!sl) {
-		static int dbg = 0;
-		if (++dbg % 12 == 0) {
-			blog(LOG_INFO, "[pdf-presenter] 覆盖调试：时间标签=%s",
-			     timeLbl ? timeLbl->text().toUtf8().constData()
-				     : "未找到");
-			const QList<QSlider *> ss = mw->findChildren<QSlider *>();
-			for (QSlider *s : ss) {
-				if (!s->isVisible())
-					continue;
-				const QPoint g = s->mapToGlobal(QPoint(0, 0));
-				QWidget *par = s->parentWidget();
-				QString txt;
-				if (par) {
-					const QList<QLabel *> pl =
-						par->findChildren<QLabel *>();
-					for (QLabel *l : pl) {
-						if (l->isVisible() && !l->text().isEmpty()) {
-							txt += l->text() + QStringLiteral("|");
-						}
-					}
-				}
-				blog(LOG_INFO,
-				     "[pdf-presenter]   slider %dx%d @%d,%d class=%s obj=%s parent=%s lbl=%s",
-				     s->width(), s->height(), g.x(), g.y(),
-				     s->metaObject()->className(),
-				     s->objectName().toUtf8().constData(),
-				     par ? par->metaObject()->className() : "?",
-				     txt.toUtf8().constData());
-			}
-			int cnt = 0;
-			for (QLabel *l : mw->findChildren<QLabel *>()) {
-				if (!l->isVisible())
-					continue;
-				const QString t = l->text();
-				if (!t.contains(QLatin1Char(':')) &&
-				    !t.contains(QLatin1Char('/')))
-					continue;
-				const QPoint g = l->mapToGlobal(QPoint(0, 0));
-				blog(LOG_INFO,
-				     "[pdf-presenter]   label '%s' @%d,%d",
-				     t.toUtf8().constData(), g.x(), g.y());
-				if (++cnt > 15)
-					break;
-			}
-		}
 		if (g_page_label)
 			g_page_label->hide();
 		return;
