@@ -8,6 +8,7 @@
  */
 #include <obs-module.h>
 #include <obs.h>
+#include <obs-frontend-api.h>
 #include <graphics/graphics.h>
 #include <graphics/matrix4.h>
 #include <graphics/vec2.h>
@@ -352,6 +353,82 @@ static void hotkey_prev(void *data, obs_hotkey_id id, obs_hotkey_t *hotkey,
 	UNUSED_PARAMETER(hotkey);
 	if (pressed)
 		advance((struct pdf_source *)data, -1);
+}
+
+/* ---------- 显示 / 隐藏：切换本来源在所有场景里的可见性 ---------- */
+struct vis_job {
+	obs_source_t *src;
+	bool visible;
+};
+
+static void vis_task(void *param)
+{
+	struct vis_job *j = (struct vis_job *)param;
+	if (j->src) {
+		const char *name = obs_source_get_name(j->src);
+		obs_frontend_source_list list = {};
+		obs_frontend_get_scenes(&list);
+		for (size_t i = 0; i < list.sources.num; i++) {
+			obs_scene_t *scene =
+				obs_scene_from_source(list.sources.array[i]);
+			if (!scene || !name)
+				continue;
+			obs_sceneitem_t *item =
+				obs_scene_find_source(scene, name);
+			if (item)
+				obs_sceneitem_set_visible(item, j->visible);
+		}
+		obs_frontend_source_list_free(&list);
+		obs_source_release(j->src);
+	}
+	delete j;
+}
+
+static void queue_visibility(struct pdf_source *s, bool visible)
+{
+	if (!s->source)
+		return;
+	struct vis_job *j = new struct vis_job();
+	j->src = obs_source_get_ref(s->source);
+	j->visible = visible;
+	if (!j->src) {
+		delete j;
+		return;
+	}
+	obs_queue_task(OBS_TASK_GRAPHICS, vis_task, j, false);
+}
+
+static void hotkey_show(void *data, obs_hotkey_id id, obs_hotkey_t *hotkey,
+			bool pressed)
+{
+	UNUSED_PARAMETER(id);
+	UNUSED_PARAMETER(hotkey);
+	if (pressed)
+		queue_visibility((struct pdf_source *)data, true);
+}
+
+static void hotkey_hide(void *data, obs_hotkey_id id, obs_hotkey_t *hotkey,
+			bool pressed)
+{
+	UNUSED_PARAMETER(id);
+	UNUSED_PARAMETER(hotkey);
+	if (pressed)
+		queue_visibility((struct pdf_source *)data, false);
+}
+
+/* 重新播放：回到第 1 页并从头自动播放 */
+static void hotkey_restart(void *data, obs_hotkey_id id, obs_hotkey_t *hotkey,
+			   bool pressed)
+{
+	UNUSED_PARAMETER(id);
+	UNUSED_PARAMETER(hotkey);
+	if (!pressed)
+		return;
+	struct pdf_source *s = (struct pdf_source *)data;
+	s->acc = 0;
+	obs_data_set_int(s->settings, "page", 1);
+	obs_data_set_bool(s->settings, "autoplay", true);
+	obs_source_update(s->source, s->settings);
 }
 
 static bool prev_btn(obs_properties_t *props, obs_property_t *prop, void *data)
@@ -743,6 +820,13 @@ static void *create(obs_data_t *settings, obs_source_t *source)
 				   obs_module_text("Hotkey.Next"), hotkey_next, s);
 	obs_hotkey_register_source(source, "obs-pdf-presenter.prev",
 				   obs_module_text("Hotkey.Prev"), hotkey_prev, s);
+	obs_hotkey_register_source(source, "obs-pdf-presenter.show",
+				   obs_module_text("Hotkey.Show"), hotkey_show, s);
+	obs_hotkey_register_source(source, "obs-pdf-presenter.hide",
+				   obs_module_text("Hotkey.Hide"), hotkey_hide, s);
+	obs_hotkey_register_source(source, "obs-pdf-presenter.restart",
+				   obs_module_text("Hotkey.Restart"),
+				   hotkey_restart, s);
 	return s;
 }
 
