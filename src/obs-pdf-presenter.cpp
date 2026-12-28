@@ -436,11 +436,7 @@ static void hotkey_restart(void *data, obs_hotkey_id id, obs_hotkey_t *hotkey,
 	UNUSED_PARAMETER(hotkey);
 	if (!pressed)
 		return;
-	struct pdf_source *s = (struct pdf_source *)data;
-	s->acc = 0;
-	obs_data_set_int(s->settings, "page", 1);
-	obs_data_set_bool(s->settings, "autoplay", true);
-	obs_source_update(s->source, s->settings);
+	restart_playback((struct pdf_source *)data);
 }
 
 static bool prev_btn(obs_properties_t *props, obs_property_t *prop, void *data)
@@ -684,18 +680,15 @@ static bool ctrl_btn(obs_properties_t *props, obs_property_t *prop, void *data)
  * 页数信息与播放/暂停、重播全部放在悬浮控制窗里显示。 */
 static void toggle_autoplay(struct pdf_source *s)
 {
-	s->autoplay = !s->autoplay;
-	s->acc = 0;
-	obs_data_set_bool(s->settings, "autoplay", s->autoplay);
-	obs_source_update(s->source, s->settings);
+	/* 走 libobs 的媒体接口：会同步触发 media_play/media_pause 信号，
+	 * OBS 原生控制条上的播放/暂停图标才会跟着变。 */
+	obs_source_media_play_pause(s->source, s->autoplay);
 }
 
 static void restart_playback(struct pdf_source *s)
 {
-	s->acc = 0;
-	obs_data_set_int(s->settings, "page", 1);
-	obs_data_set_bool(s->settings, "autoplay", true);
-	obs_source_update(s->source, s->settings);
+	/* 同理，走 obs_source_media_restart 让原生控制条同步状态 */
+	obs_source_media_restart(s->source);
 }
 
 /* ============ OBS「可控制媒体源」接口 ============
@@ -708,12 +701,20 @@ static void media_play_pause(void *data, bool pause)
 	struct pdf_source *s = (struct pdf_source *)data;
 	if (s->autoplay == !pause)
 		return;
-	toggle_autoplay(s);
+	s->autoplay = !pause;
+	s->acc = 0;
+	obs_data_set_bool(s->settings, "autoplay", s->autoplay);
+	obs_source_update(s->source, s->settings);
 }
 
 static void media_restart(void *data)
 {
-	restart_playback((struct pdf_source *)data);
+	struct pdf_source *s = (struct pdf_source *)data;
+	s->acc = 0;
+	obs_data_set_int(s->settings, "page", 1);
+	obs_data_set_bool(s->settings, "autoplay", true);
+	s->autoplay = true;
+	obs_source_update(s->source, s->settings);
 }
 
 static void media_stop(void *data)
