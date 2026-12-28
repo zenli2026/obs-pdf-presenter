@@ -914,28 +914,45 @@ static void get_defaults(obs_data_t *settings)
 #ifdef PDF_USE_QT
 static QLabel *g_page_label = nullptr;
 static QTimer *g_page_timer = nullptr;
+static bool g_overlay_logged = false;
+
+/* 形如 00:00:00 / -00:00:00 的文本 */
+static bool looks_like_time(const QString &t)
+{
+	int digits = 0, colons = 0;
+	for (const QChar c : t) {
+		if (c.isDigit())
+			digits++;
+		else if (c == QLatin1Char(':'))
+			colons++;
+	}
+	return colons >= 2 && digits >= 6 && t.contains(QLatin1Char('/'));
+}
+
+static void start_page_overlay();
 
 static void update_page_overlay()
 {
+	if (!g_page_timer)
+		start_page_overlay();
 	void *mwin = obs_frontend_get_main_window();
 	if (!mwin)
 		return;
 	QWidget *mw = (QWidget *)mwin;
 
-	/* 1) 找控制条右侧的时间标签（形如 00:00:00 / -00:00:00） */
+	/* 1) 找控制条上那个时间标签 */
 	QLabel *timeLbl = nullptr;
 	const QList<QLabel *> labels = mw->findChildren<QLabel *>();
 	for (QLabel *l : labels) {
 		if (!l->isVisible())
 			continue;
-		const QString t = l->text();
-		if (t.contains(':') && t.contains('/')) {
+		if (looks_like_time(l->text())) {
 			timeLbl = l;
 			break;
 		}
 	}
 
-	/* 2) 同一行、横向的那根滑杆就是进度条 */
+	/* 2) 与之同一行、横向的那根滑杆就是进度条 */
 	QSlider *sl = nullptr;
 	if (timeLbl) {
 		const QPoint tc = timeLbl->mapTo(mw, timeLbl->rect().center());
@@ -943,10 +960,10 @@ static void update_page_overlay()
 		for (QSlider *s : sliders) {
 			if (!s->isVisible())
 				continue;
-			if (s->width() < s->height() * 2)
-				continue; /* 竖向音量推子 */
+			if (s->width() < s->height() * 2 || s->width() < 40)
+				continue; /* 竖向音量推子之类 */
 			const QPoint c = s->mapTo(mw, s->rect().center());
-			if (qAbs(c.y() - tc.y()) <= 20 && s->width() > 40) {
+			if (qAbs(c.y() - tc.y()) <= 20) {
 				sl = s;
 				break;
 			}
@@ -960,36 +977,39 @@ static void update_page_overlay()
 	}
 
 	if (!g_page_label) {
-		g_page_label = new QLabel(sl->parentWidget());
+		g_page_label = new QLabel(sl);
 		g_page_label->setAlignment(Qt::AlignCenter);
-		g_page_label->setStyleSheet("background:#232323;color:#eaeaea;"
-					    "font-family:'Microsoft YaHei UI';"
-					    "font-size:12px;font-weight:600;");
-	} else if (g_page_label->parentWidget() != sl->parentWidget()) {
-		g_page_label->setParent(sl->parentWidget());
+		g_page_label->setStyleSheet(
+			"background:#232323;color:#eaeaea;"
+			"font-family:'Microsoft YaHei UI';"
+			"font-size:11px;font-weight:600;");
+	} else if (g_page_label->parentWidget() != sl) {
+		g_page_label->setParent(sl);
 	}
-	g_page_label->setGeometry(sl->geometry());
+	g_page_label->setGeometry(0, 0, sl->width(), sl->height());
 
 	if (g_overlay_src && g_overlay_src->pageCount > 0) {
 		const int cur = g_overlay_src->curPage > 0
 					? g_overlay_src->curPage
 					: 1;
 		g_page_label->setText(
-			QStringLiteral("第 %1 页 / 共 %2 页")
-				.arg(cur)
-				.arg(g_overlay_src->pageCount));
+			QStringLiteral("第%1页/共%2页").arg(cur).arg(
+				g_overlay_src->pageCount));
 		g_page_label->show();
 		g_page_label->raise();
+		if (!g_overlay_logged) {
+			g_overlay_logged = true;
+			blog(LOG_INFO,
+			     "[pdf-presenter] 已用页码标签覆盖原生进度条（%dx%d）",
+			     sl->width(), sl->height());
+		}
 	} else {
 		g_page_label->hide();
 	}
 }
 
-static void frontend_event_cb(enum obs_frontend_event event, void *ptr)
+static void start_page_overlay()
 {
-	UNUSED_PARAMETER(ptr);
-	if (event != OBS_FRONTEND_EVENT_FINISHED_LOADING)
-		return;
 	if (g_page_timer)
 		return;
 	void *mwin = obs_frontend_get_main_window();
@@ -999,12 +1019,20 @@ static void frontend_event_cb(enum obs_frontend_event event, void *ptr)
 	QObject::connect(g_page_timer, &QTimer::timeout,
 			 []() { update_page_overlay(); });
 	g_page_timer->start(400);
-	update_page_overlay();
+	QTimer::singleShot(600, []() { update_page_overlay(); });
+}
+
+static void frontend_event_cb(enum obs_frontend_event event, void *ptr)
+{
+	UNUSED_PARAMETER(ptr);
+	if (event == OBS_FRONTEND_EVENT_FINISHED_LOADING)
+		start_page_overlay();
 }
 #endif
 
 static void *create(obs_data_t *settings, obs_source_t *source)
-{	struct pdf_source *s = new struct pdf_source();
+{
+	struct pdf_source *s = new struct pdf_source();
 	s->source = source;
 	s->settings = settings;
 	obs_data_addref(s->settings);
@@ -1092,6 +1120,7 @@ bool obs_module_load(void)
 
 #ifdef PDF_USE_QT
 	obs_frontend_add_event_callback(frontend_event_cb, nullptr);
+	start_page_overlay(); /* 若前端已就绪，立即开始覆盖进度条 */
 #endif
 
 	blog(LOG_INFO, "[pdf-presenter] 演示文稿播放器插件已加载 (v%s)", PLUGIN_VERSION);
