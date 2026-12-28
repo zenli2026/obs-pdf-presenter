@@ -24,6 +24,16 @@
 #include <cmath>
 #include <cstdio>
 
+#ifdef PDF_USE_QT
+#include <QMainWindow>
+#include <QWidget>
+#include <QSlider>
+#include <QLabel>
+#include <QTimer>
+#include <QString>
+#include <QPoint>
+#endif
+
 #define PLUGIN_NAME    "obs-pdf-presenter"
 #define PLUGIN_VERSION "1.0.0"
 
@@ -207,6 +217,11 @@ struct pdf_source {
 	float acc = 0;   // 自动播放计时（秒）
 };
 
+#ifdef PDF_USE_QT
+/* 当前用于在原生控制条上显示页码的源（最近载入文档的那个） */
+static struct pdf_source *g_overlay_src = nullptr;
+#endif
+
 static const char *get_name(void *unused)
 {
 	UNUSED_PARAMETER(unused);
@@ -317,8 +332,12 @@ static void load_document(struct pdf_source *s)
 	     s->pageCount);
 
 	/* 载入成功后自动弹出页数/翻页控制窗（用户可自行关闭） */
+#ifdef PDF_USE_QT
+	g_overlay_src = s;
+#else
 	if (s->pageCount > 0 && !s->cw)
 		open_ctrl_window(s);
+#endif
 }
 
 /* 翻页并应用（改设置后触发 update 统一重渲染） */
@@ -888,9 +907,104 @@ static void get_defaults(obs_data_t *settings)
 	obs_data_set_default_int(settings, "interval", 5);
 }
 
-static void *create(obs_data_t *settings, obs_source_t *source)
+/* ============ 用页码盖掉 OBS 原生控制条里的进度条（Qt 层） ============
+ * OBS 媒体控制条的布局写死在 Qt 里，Win32 层面改不了；这里在运行时找到那根
+ * 横向 QSlider，用尺寸相同的 QLabel 盖上去显示「第 X 页 / 共 Y 页」。
+ * 没选中演示文稿源时控制条本身是隐藏的，标签也一起隐藏。 */
+#ifdef PDF_USE_QT
+static QLabel *g_page_label = nullptr;
+static QTimer *g_page_timer = nullptr;
+
+static void update_page_overlay()
 {
-	struct pdf_source *s = new struct pdf_source();
+	void *mwin = obs_frontend_get_main_window();
+	if (!mwin)
+		return;
+	QWidget *mw = (QWidget *)mwin;
+
+	/* 1) 找控制条右侧的时间标签（形如 00:00:00 / -00:00:00） */
+	QLabel *timeLbl = nullptr;
+	const QList<QLabel *> labels = mw->findChildren<QLabel *>();
+	for (QLabel *l : labels) {
+		if (!l->isVisible())
+			continue;
+		const QString t = l->text();
+		if (t.contains(':') && t.contains('/')) {
+			timeLbl = l;
+			break;
+		}
+	}
+
+	/* 2) 同一行、横向的那根滑杆就是进度条 */
+	QSlider *sl = nullptr;
+	if (timeLbl) {
+		const QPoint tc = timeLbl->mapTo(mw, timeLbl->rect().center());
+		const QList<QSlider *> sliders = mw->findChildren<QSlider *>();
+		for (QSlider *s : sliders) {
+			if (!s->isVisible())
+				continue;
+			if (s->width() < s->height() * 2)
+				continue; /* 竖向音量推子 */
+			const QPoint c = s->mapTo(mw, s->rect().center());
+			if (qAbs(c.y() - tc.y()) <= 20 && s->width() > 40) {
+				sl = s;
+				break;
+			}
+		}
+	}
+
+	if (!sl) {
+		if (g_page_label)
+			g_page_label->hide();
+		return;
+	}
+
+	if (!g_page_label) {
+		g_page_label = new QLabel(sl->parentWidget());
+		g_page_label->setAlignment(Qt::AlignCenter);
+		g_page_label->setStyleSheet("background:#232323;color:#eaeaea;"
+					    "font-family:'Microsoft YaHei UI';"
+					    "font-size:12px;font-weight:600;");
+	} else if (g_page_label->parentWidget() != sl->parentWidget()) {
+		g_page_label->setParent(sl->parentWidget());
+	}
+	g_page_label->setGeometry(sl->geometry());
+
+	if (g_overlay_src && g_overlay_src->pageCount > 0) {
+		const int cur = g_overlay_src->curPage > 0
+					? g_overlay_src->curPage
+					: 1;
+		g_page_label->setText(
+			QStringLiteral("第 %1 页 / 共 %2 页")
+				.arg(cur)
+				.arg(g_overlay_src->pageCount));
+		g_page_label->show();
+		g_page_label->raise();
+	} else {
+		g_page_label->hide();
+	}
+}
+
+static void frontend_event_cb(enum obs_frontend_event event, void *ptr)
+{
+	UNUSED_PARAMETER(ptr);
+	if (event != OBS_FRONTEND_EVENT_FINISHED_LOADING)
+		return;
+	if (g_page_timer)
+		return;
+	void *mwin = obs_frontend_get_main_window();
+	if (!mwin)
+		return;
+	g_page_timer = new QTimer((QObject *)mwin);
+	QObject::connect(g_page_timer, &QTimer::timeout,
+			 []() { update_page_overlay(); });
+	g_page_timer->start(400);
+	update_page_overlay();
+}
+#endif
+
+static void *create(obs_data_t *settings, obs_source_t *source)
+{	struct pdf_source *s = new struct pdf_source();
 	s->source = source;
 	s->settings = settings;
 	obs_data_addref(s->settings);
@@ -975,12 +1089,20 @@ bool obs_module_load(void)
 	obs_register_source(&source_info);
 	registered = true;
 	multiview_module_load();
+
+#ifdef PDF_USE_QT
+	obs_frontend_add_event_callback(frontend_event_cb, nullptr);
+#endif
+
 	blog(LOG_INFO, "[pdf-presenter] 演示文稿播放器插件已加载 (v%s)", PLUGIN_VERSION);
 	return true;
 }
 
 void obs_module_unload(void)
 {
+#ifdef PDF_USE_QT
+	obs_frontend_remove_event_callback(frontend_event_cb, nullptr);
+#endif
 	multiview_module_unload();
 	if (registered && pdfium_ok())
 		pFPDF_DestroyLibrary();
