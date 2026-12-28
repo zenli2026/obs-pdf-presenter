@@ -971,6 +971,22 @@ static void update_page_overlay()
 	}
 
 	if (!sl) {
+		static int dbg = 0;
+		if (++dbg % 12 == 0) {
+			blog(LOG_INFO, "[pdf-presenter] 覆盖调试：时间标签=%s",
+			     timeLbl ? timeLbl->text().toUtf8().constData()
+				     : "未找到");
+			const QList<QSlider *> ss = mw->findChildren<QSlider *>();
+			for (QSlider *s : ss) {
+				if (!s->isVisible())
+					continue;
+				const QPoint g = s->mapToGlobal(QPoint(0, 0));
+				blog(LOG_INFO,
+				     "[pdf-presenter]   slider %dx%d @%d,%d class=%s",
+				     s->width(), s->height(), g.x(), g.y(),
+				     s->metaObject()->className());
+			}
+		}
 		if (g_page_label)
 			g_page_label->hide();
 		return;
