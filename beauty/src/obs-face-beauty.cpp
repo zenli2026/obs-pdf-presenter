@@ -25,7 +25,7 @@
 #include <cstdio>
 #include <string>
 
-#define PLUGIN_VERSION "1.0.2"
+#define PLUGIN_VERSION "1.0.3"
 
 /* 检测用小图尺寸 */
 #define DET_W 320
@@ -113,14 +113,22 @@ float4 PS(VertOut v) : TARGET
 	float skin = skinMask(c);
 
 	if (smoothAmt > 0.001) {
-		float2 p1 = texel * 2.0;
+		float2 p1 = texel * 1.8;
 		float3 b1 = (sampleImg(wuv + float2(p1.x, 0)) + sampleImg(wuv - float2(p1.x, 0)) +
 			     sampleImg(wuv + float2(0, p1.y)) + sampleImg(wuv - float2(0, p1.y))) * 0.25;
-		float2 p2 = texel * 4.6;
+		float2 p2 = texel * 4.0;
 		float3 b2 = (sampleImg(wuv + float2(p2.x, 0)) + sampleImg(wuv - float2(p2.x, 0)) +
 			     sampleImg(wuv + float2(0, p2.y)) + sampleImg(wuv - float2(0, p2.y))) * 0.25;
-		float3 sm = lerp(b2, b1, 0.55);
-		o = lerp(o, sm, smoothAmt * skin * 0.88);
+		float3 sm = lerp(b2, b1, 0.45);
+
+		/* 频率分离：把细节（眼睛、睫毛、嘴唇边缘、鼻翼）留住，
+		   只压平低频的肤色不均，避免整张脸糊成一片 */
+		float3 detail = c - sm;
+		float dm = max(max(abs(detail.r), abs(detail.g)), abs(detail.b));
+		float protect = 1.0 - smoothstep(0.05, 0.14, dm);
+
+		float amt = smoothAmt * skin * protect * 0.9;
+		o = lerp(o, sm + detail * 0.75, amt);
 	}
 
 	if (whiteAmt > 0.001) {
@@ -258,8 +266,8 @@ static void disp_build(struct beauty_filter *f)
 				wx = wx > 0.0f ? wx * wx : 0.0f;
 
 				float w = wv * wx * weight;
-				/* 采样位移取反 → 画面内容朝中轴内收；越靠颊边收得越多 */
-				ox = -dx * 1.7f * w * ax * hw;
+				/* 采样位移为正 → 画面内容朝中轴内收（右侧取正、左侧取负） */
+				ox = dx * 1.7f * w * ax * hw;
 				if (ox > 0.040f)
 					ox = 0.040f;
 				if (ox < -0.040f)
