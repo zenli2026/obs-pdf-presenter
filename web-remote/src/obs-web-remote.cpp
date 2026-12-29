@@ -301,8 +301,11 @@ static void capture_thumb_task(void *param)
 {
 	thumb_req *r = (thumb_req *)param;
 	obs_source_t *sc = obs_get_source_by_name(r->scene.c_str());
-	if (!sc)
+	if (!sc) {
+		blog(LOG_WARNING, "[web-remote] 缩略图：找不到源 %s",
+		     r->scene.c_str());
 		return;
+	}
 
 	uint32_t sw = obs_source_get_width(sc);
 	uint32_t sh = obs_source_get_height(sc);
@@ -320,6 +323,9 @@ static void capture_thumb_task(void *param)
 		obs_view_render(view);
 		gs_texrender_end(tr);
 		full = gs_texrender_get_texture(tr);
+	} else {
+		blog(LOG_WARNING, "[web-remote] 缩略图：渲染目标创建失败 %ux%u",
+		     sw, sh);
 	}
 
 	gs_texture_t *thumb = nullptr;
@@ -361,7 +367,13 @@ static void capture_thumb_task(void *param)
 				}
 				gs_stagesurface_unmap(stage);
 				r->ok = true;
+			} else {
+				blog(LOG_WARNING,
+				     "[web-remote] 缩略图：读回像素失败");
 			}
+		} else {
+			blog(LOG_WARNING, "[web-remote] 缩略图：暂存表面创建失败");
+		}
 		}
 	}
 
