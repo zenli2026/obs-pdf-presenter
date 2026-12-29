@@ -37,7 +37,7 @@
 #include <algorithm>
 
 #define PLUGIN_NAME "obs-web-remote"
-#define PLUGIN_VERSION "1.0.6"
+#define PLUGIN_VERSION "1.0.7"
 
 #define DEFAULT_PORT 8899
 #define THUMB_W 320
@@ -466,8 +466,10 @@ static std::vector<unsigned char> rgba_to_bmp(const std::vector<unsigned char> &
 struct hk_scan {
 	int n_left = 0;
 	int n_right = 0;
-	obs_hotkey_id prev_id = OBS_INVALID_HOTKEY_ID;
-	obs_hotkey_id next_id = OBS_INVALID_HOTKEY_ID;
+	int n_page_up = 0;
+	int n_page_down = 0;
+	std::vector<obs_hotkey_id> prev_ids;
+	std::vector<obs_hotkey_id> next_ids;
 };
 
 static bool hk_bind_cb(void *data, size_t idx, obs_hotkey_binding_t *b)
@@ -479,6 +481,10 @@ static bool hk_bind_cb(void *data, size_t idx, obs_hotkey_binding_t *b)
 		s->n_left++;
 	else if (c.key == OBS_KEY_RIGHT)
 		s->n_right++;
+	else if (c.key == OBS_KEY_PAGEUP)
+		s->n_page_up++;
+	else if (c.key == OBS_KEY_PAGEDOWN)
+		s->n_page_down++;
 	return true;
 }
 
@@ -489,15 +495,17 @@ static bool hk_scan_cb(void *data, obs_hotkey_id id, obs_hotkey_t *hk)
 	if (nm) {
 		std::string n = nm;
 		if (n.find(".next") != std::string::npos)
-			s->next_id = id;
+			s->next_ids.push_back(id);
 		else if (n.find(".prev") != std::string::npos)
-			s->prev_id = id;
+			s->prev_ids.push_back(id);
 	}
 	return true;
 }
 
-/* dir: 0=左 1=右。优先按真实按键注入（等同键盘方向键），
- * 若没有任何热键绑定在方向键上，则回退到 prev/next 类热键。 */
+/* dir: 0=左 1=右。
+ * 优先按真实按键注入（等同键盘 ←/→，若绑的是 PageUp/PageDown 也照发），
+ * 否则回退到把所有 prev/next 类热键都触发一遍——具体哪个源响应，
+ * 由插件自己按「是否在当前场景」判断。 */
 static std::string send_arrow_action(int dir)
 {
 	std::string how = "none";
@@ -505,21 +513,30 @@ static std::string send_arrow_action(int dir)
 		hk_scan sc;
 		obs_enum_hotkeys(hk_scan_cb, &sc);
 		obs_enum_hotkey_bindings(hk_bind_cb, &sc);
-		int bound = dir ? sc.n_right : sc.n_left;
-		if (bound > 0) {
+		bool use_arrow = dir ? (sc.n_right > 0 || sc.n_page_down > 0)
+				     : (sc.n_left > 0 || sc.n_page_up > 0);
+		if (use_arrow) {
 			obs_key_combination_t c;
 			memset(&c, 0, sizeof(c));
-			c.key = dir ? OBS_KEY_RIGHT : OBS_KEY_LEFT;
+			if (dir)
+				c.key = sc.n_right > 0 ? OBS_KEY_RIGHT
+						       : OBS_KEY_PAGEDOWN;
+			else
+				c.key = sc.n_left > 0 ? OBS_KEY_LEFT
+						      : OBS_KEY_PAGEUP;
 			obs_hotkey_inject_event(c, true);
 			obs_hotkey_inject_event(c, false);
 			how = "arrow";
 			return;
 		}
-		obs_hotkey_id id = dir ? sc.next_id : sc.prev_id;
-		if (id == OBS_INVALID_HOTKEY_ID)
+		const std::vector<obs_hotkey_id> &ids =
+			dir ? sc.next_ids : sc.prev_ids;
+		if (ids.empty())
 			return;
-		obs_hotkey_trigger_routed_callback(id, true);
-		obs_hotkey_trigger_routed_callback(id, false);
+		for (obs_hotkey_id id : ids) {
+			obs_hotkey_trigger_routed_callback(id, true);
+			obs_hotkey_trigger_routed_callback(id, false);
+		}
 		how = "hotkey";
 	});
 	return how;

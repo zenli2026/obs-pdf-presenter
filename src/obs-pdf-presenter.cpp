@@ -37,7 +37,7 @@
 #endif
 
 #define PLUGIN_NAME    "obs-pdf-presenter"
-#define PLUGIN_VERSION "1.0.1"
+#define PLUGIN_VERSION "1.0.2"
 
 /* 悬浮控制窗消息/控件 ID */
 #define WM_CTRL_REFRESH (WM_USER + 10)
@@ -391,13 +391,64 @@ static void video_tick(void *data, float seconds)
 static void toggle_autoplay(struct pdf_source *s);
 static void restart_playback(struct pdf_source *s);
 
+/* ---------- 判断某个来源是否在当前输出场景里（含一层群组） ----------
+ * 用户要求：翻页只作用于当前场景里的演示文稿，不能顺带翻别的场景。 */
+struct find_ctx {
+	obs_source_t *target;
+	bool found;
+};
+
+static bool find_item_cb(obs_scene_t *scene, obs_sceneitem_t *item, void *param)
+{
+	UNUSED_PARAMETER(scene);
+	struct find_ctx *c = (struct find_ctx *)param;
+	obs_source_t *s = obs_sceneitem_get_source(item);
+	if (!s)
+		return true;
+	if (s == c->target) {
+		c->found = true;
+		return false;
+	}
+	if (obs_source_get_type(s) == OBS_SOURCE_TYPE_SCENE) {
+		obs_scene_t *inner = obs_scene_from_source(s);
+		if (inner) {
+			struct find_ctx sub = {c->target, false};
+			obs_scene_enum_items(inner, find_item_cb, &sub);
+			if (sub.found) {
+				c->found = true;
+				return false;
+			}
+		}
+	}
+	return true;
+}
+
+static bool source_in_current_scene(obs_source_t *src)
+{
+	if (!src)
+		return false;
+	obs_source_t *cur = obs_frontend_get_current_scene();
+	if (!cur)
+		return false;
+	bool found = false;
+	obs_scene_t *scene = obs_scene_from_source(cur);
+	if (scene) {
+		struct find_ctx c = {src, false};
+		obs_scene_enum_items(scene, find_item_cb, &c);
+		found = c.found;
+	}
+	obs_source_release(cur);
+	return found;
+}
+
 static void hotkey_next(void *data, obs_hotkey_id id, obs_hotkey_t *hotkey,
 			bool pressed)
 {
 	UNUSED_PARAMETER(id);
 	UNUSED_PARAMETER(hotkey);
-	if (pressed)
-		advance((struct pdf_source *)data, 1);
+	struct pdf_source *s = (struct pdf_source *)data;
+	if (pressed && source_in_current_scene(s->source))
+		advance(s, 1);
 }
 
 static void hotkey_prev(void *data, obs_hotkey_id id, obs_hotkey_t *hotkey,
@@ -405,8 +456,9 @@ static void hotkey_prev(void *data, obs_hotkey_id id, obs_hotkey_t *hotkey,
 {
 	UNUSED_PARAMETER(id);
 	UNUSED_PARAMETER(hotkey);
-	if (pressed)
-		advance((struct pdf_source *)data, -1);
+	struct pdf_source *s = (struct pdf_source *)data;
+	if (pressed && source_in_current_scene(s->source))
+		advance(s, -1);
 }
 
 /* ---------- 显示 / 隐藏：切换本来源在所有场景里的可见性 ---------- */
@@ -1117,6 +1169,27 @@ static void frontend_event_cb(enum obs_frontend_event event, void *ptr)
 #endif
 }
 
+/* 默认按键绑定：只有用户没自己绑过才写入，避免覆盖自定义热键 */
+static void bind_default_key(obs_hotkey_id id, const char *key_name)
+{
+	if (id == OBS_INVALID_HOTKEY_ID)
+		return;
+	obs_data_array_t *cur = obs_hotkey_save(id);
+	if (cur) {
+		bool has = obs_data_array_count(cur) > 0;
+		obs_data_array_release(cur);
+		if (has)
+			return;
+	}
+	obs_data_array_t *arr = obs_data_array_create();
+	obs_data_t *b = obs_data_create();
+	obs_data_set_string(b, "key", key_name);
+	obs_data_array_push_back(arr, b);
+	obs_data_release(b);
+	obs_hotkey_load(id, arr);
+	obs_data_array_release(arr);
+}
+
 static void *create(obs_data_t *settings, obs_source_t *source)
 {
 	struct pdf_source *s = new struct pdf_source();
@@ -1126,10 +1199,12 @@ static void *create(obs_data_t *settings, obs_source_t *source)
 
 	obs_source_update(s->source, s->settings);
 
-	obs_hotkey_register_source(source, "obs-pdf-presenter.next",
-				   obs_module_text("Hotkey.Next"), hotkey_next, s);
-	obs_hotkey_register_source(source, "obs-pdf-presenter.prev",
-				   obs_module_text("Hotkey.Prev"), hotkey_prev, s);
+	obs_hotkey_id hk_next = obs_hotkey_register_source(
+		source, "obs-pdf-presenter.next", obs_module_text("Hotkey.Next"),
+		hotkey_next, s);
+	obs_hotkey_id hk_prev = obs_hotkey_register_source(
+		source, "obs-pdf-presenter.prev", obs_module_text("Hotkey.Prev"),
+		hotkey_prev, s);
 	obs_hotkey_register_source(source, "obs-pdf-presenter.show",
 				   obs_module_text("Hotkey.Show"), hotkey_show, s);
 	obs_hotkey_register_source(source, "obs-pdf-presenter.hide",
@@ -1137,6 +1212,10 @@ static void *create(obs_data_t *settings, obs_source_t *source)
 	obs_hotkey_register_source(source, "obs-pdf-presenter.restart",
 				   obs_module_text("Hotkey.Restart"),
 				   hotkey_restart, s);
+
+	/* 翻页默认绑 PageDown / PageUp（用户改过就不覆盖） */
+	bind_default_key(hk_next, "OBS_KEY_PAGEDOWN");
+	bind_default_key(hk_prev, "OBS_KEY_PAGEUP");
 	{
 		std::lock_guard<std::mutex> lk(g_src_mutex);
 		g_live_sources.push_back(s);

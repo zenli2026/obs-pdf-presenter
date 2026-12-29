@@ -35,7 +35,7 @@
     },
     "name": "obs-pdf-presenter",
     "displayName": "演示文稿播放器 (PDF/PPT)",
-    "version": "1.0.1",
+    "version": "1.0.2",
     "author": "zenli2026",
     "website": "https://github.com/zenli2026/obs-pdf-presenter",
     "email": "zenlwq@qq.com"
