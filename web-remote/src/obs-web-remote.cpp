@@ -67,12 +67,20 @@ static void run_ui(std::function<void()> fn)
 	obs_queue_task(OBS_TASK_UI, exec_task, &c, true);
 }
 
+/* graphics 线程上的任务必须在进入图形上下文后才能调用 gs_* 接口 */
+static void exec_task_graphics(void *param)
+{
+	obs_enter_graphics();
+	exec_task(param);
+	obs_leave_graphics();
+}
+
 /* 把一段逻辑丢到 graphics 线程并等待完成 */
 static void run_graphics(std::function<void()> fn)
 {
 	task_ctx c;
 	c.fn = std::move(fn);
-	obs_queue_task(OBS_TASK_GRAPHICS, exec_task, &c, true);
+	obs_queue_task(OBS_TASK_GRAPHICS, exec_task_graphics, &c, true);
 }
 
 /* ============================ 小工具 ============================ */
