@@ -575,6 +575,8 @@ static void beauty_filter_remove(void *data, obs_source_t *source)
 }
 
 /* ------------------------------------------------------------------ */
+OBS_DECLARE_MODULE()
+
 struct obs_source_info face_beauty_info = {};
 
 bool obs_module_load(void)
