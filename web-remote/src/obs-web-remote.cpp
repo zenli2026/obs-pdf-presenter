@@ -36,7 +36,7 @@
 #include <algorithm>
 
 #define PLUGIN_NAME "obs-web-remote"
-#define PLUGIN_VERSION "1.0.2"
+#define PLUGIN_VERSION "1.0.3"
 
 #define DEFAULT_PORT 8899
 #define THUMB_W 320
@@ -512,7 +512,7 @@ static const char *PAGE_HTML =
 	"color:#9aa0a6;background:#212429;border-radius:20px;padding:6px 12px}"
 	"#rt{flex:none;font-size:13px;color:#ffb4b4;background:#2b2528;"
 	"border:0;border-radius:20px;padding:8px 12px;font-family:inherit}"
-	"#rt:disabled{color:#5a5f66;background:#202328}"
+	"#rt:disabled{color:#6a7078;background:#1f2227}"
 	"[hidden]{display:none!important}"
 	".tabs{display:flex;gap:8px;margin:0 0 12px}"
 	".tab{flex:1;padding:9px 0;border:0;border-radius:10px;background:#212429;"
@@ -768,15 +768,17 @@ static const char *PAGE_HTML =
 	"body:JSON.stringify({items:items})}).then(function(r){return r})"
 	".then(function(){flow={items:items};closeEditor();renderFlow();})"
 	".catch(function(){alert('保存失败，确认 OBS 还开着再试')});};"
-	"Array.prototype.forEach.call(document.querySelectorAll('.tab'),"
-	"function(b){b.onclick=function(){"
-	"Array.prototype.forEach.call(document.querySelectorAll('.tab'),"
-	"function(x){x.classList.remove('on')});"
-	"b.classList.add('on');var t=b.getAttribute('data-tab');"
+	"function showTab(t){"
+	"Array.prototype.forEach.call(document.querySelectorAll('.tab'),function(x){"
+	"if(x.getAttribute('data-tab')===t)x.classList.add('on');"
+	"else x.classList.remove('on');});"
 	"document.getElementById('scenesView').hidden=(t!=='scenes');"
 	"document.getElementById('flowView').hidden=(t!=='flow');"
 	"if(t==='flow'){renderFlow();}else{render();}"
-	"};});"
+	"}"
+	"Array.prototype.forEach.call(document.querySelectorAll('.tab'),"
+	"function(b){b.onclick=function(){showTab(b.getAttribute('data-tab'))};});"
+	"if(location.hash==='#flow')showTab('flow');"
 	"function tick(){api('/api/state').then(function(r){return r.json()})"
 	".then(function(j){state=j;render();"
 	"if(!document.getElementById('flowView').hidden)renderFlow();"
