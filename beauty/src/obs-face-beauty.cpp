@@ -564,8 +564,11 @@ static void do_detect(struct beauty_filter *f, obs_source_t *target,
 		struct vec4 clear_color;
 		vec4_zero(&clear_color);
 		gs_clear(GS_CLEAR_COLOR, &clear_color, 0.0f, 0);
+		gs_matrix_push();
+		gs_matrix_identity();
 		gs_ortho(0.0f, (float)bw, 0.0f, (float)bh, -100.0f, 100.0f);
 		obs_source_video_render(target);
+		gs_matrix_pop();
 		gs_texrender_end(f->small_tr);
 	}
 	f->reading = false;
