@@ -153,94 +153,6 @@ technique Draw
 }
 )OBS";
 
-/* ---- 临时自检：定位哪种写法让 OBS 着色器解析失败 ---- */
-#define FB_TEST1 R"OBS(
-uniform float4x4 ViewProj;
-uniform texture2d image;
-sampler_state def_sampler { Filter = Linear; AddressU = Clamp; AddressV = Clamp; };
-struct VertIn { float4 pos : POSITION; float2 uv : TEXCOORD0; };
-struct VertOut { float4 pos : POSITION; float2 uv : TEXCOORD0; };
-VertOut VS(VertIn v) { VertOut o; o.pos = mul(float4(v.pos.xyz, 1.0), ViewProj); o.uv = v.uv; return o; }
-float4 PS(VertOut v) : TARGET { return image.Sample(def_sampler, v.uv); }
-technique Draw { pass { vertex_shader = VS(v); pixel_shader = PS(v); } }
-)OBS"
-
-#define FB_TEST2 R"OBS(
-uniform float4x4 ViewProj;
-uniform texture2d image;
-uniform texture2d disp;
-uniform float4 faceBox;
-sampler_state def_sampler { Filter = Linear; AddressU = Clamp; AddressV = Clamp; };
-struct VertIn { float4 pos : POSITION; float2 uv : TEXCOORD0; };
-struct VertOut { float4 pos : POSITION; float2 uv : TEXCOORD0; };
-VertOut VS(VertIn v) { VertOut o; o.pos = mul(float4(v.pos.xyz, 1.0), ViewProj); o.uv = v.uv; return o; }
-float3 sampleImg(float2 uv) { return image.Sample(def_sampler, uv).rgb; }
-float skinMask(float3 c)
-{
-	float y = dot(c, float3(0.299, 0.587, 0.114));
-	float cb = (c.b - y) * 0.564 + 0.5;
-	float cr = (c.r - y) * 0.713 + 0.5;
-	float m = 1.0;
-	m *= smoothstep(0.06, 0.16, y) * (1.0 - smoothstep(0.92, 1.0, y));
-	m *= smoothstep(0.26, 0.35, cb) * (1.0 - smoothstep(0.52, 0.60, cb));
-	return saturate(m);
-}
-float4 PS(VertOut v) : TARGET { return float4(sampleImg(v.uv) * skinMask(sampleImg(v.uv)), 1.0); }
-technique Draw { pass { vertex_shader = VS(v); pixel_shader = PS(v); } }
-)OBS"
-
-#define FB_TEST3 R"OBS(
-uniform float4x4 ViewProj;
-uniform texture2d image;
-uniform texture2d disp;
-uniform float slim;
-uniform float maxShift;
-uniform float showBox;
-uniform float4 faceBox;
-sampler_state def_sampler { Filter = Linear; AddressU = Clamp; AddressV = Clamp; };
-struct VertIn { float4 pos : POSITION; float2 uv : TEXCOORD0; };
-struct VertOut { float4 pos : POSITION; float2 uv : TEXCOORD0; };
-VertOut VS(VertIn v) { VertOut o; o.pos = mul(float4(v.pos.xyz, 1.0), ViewProj); o.uv = v.uv; return o; }
-float4 PS(VertOut v) : TARGET
-{
-	float2 uv = v.uv;
-	float2 wuv = uv;
-	if (slim > 0.001) {
-		float2 d = (disp.Sample(def_sampler, uv).rg - 0.5) * 2.0 * maxShift;
-		wuv = uv + d * slim;
-	}
-	float3 o = image.Sample(def_sampler, wuv).rgb;
-	if (showBox > 0.5 && faceBox.z > 0.0001) {
-		float2 p = (wuv - faceBox.xy) / max(faceBox.zw, float2(0.00001, 0.00001));
-		float e = max(abs(p.x), abs(p.y));
-		if (e > 0.96 && e < 1.06)
-			o = lerp(o, float3(0.1, 1.0, 0.3), 0.85);
-	}
-	return float4(saturate(o), 1.0);
-}
-technique Draw { pass { vertex_shader = VS(v); pixel_shader = PS(v); } }
-)OBS"
-
-static void fb_selftest(void)
-{
-	const struct {
-		const char *tag;
-		const char *src;
-	} tests[] = {{"T1-minimal", FB_TEST1}, {"T2-func", FB_TEST2},
-		     {"T3-branch", FB_TEST3}};
-	obs_enter_graphics();
-	for (size_t i = 0; i < sizeof(tests) / sizeof(tests[0]); i++) {
-		char *err = nullptr;
-		gs_effect_t *eff = gs_effect_create(tests[i].src, "selftest.effect", &err);
-		blog(LOG_INFO, "[face-beauty] selftest %s: %s %s", tests[i].tag,
-		     eff ? "OK" : "FAIL", err ? err : "");
-		if (eff)
-			gs_effect_destroy(eff);
-		bfree(err);
-	}
-	obs_leave_graphics();
-}
-
 /* ------------------------------------------------------------------ */
 struct beauty_filter {
 	obs_source_t *context;
@@ -280,8 +192,6 @@ struct beauty_filter {
 	float cx, cy, fw, fh; /* 归一化 */
 	int64_t last_face_ns;
 	int log_budget;
-	int dbg_left;
-	bool dumped;
 };
 
 /* 生成一张全 0.5（无位移）的贴图 */
@@ -365,12 +275,6 @@ static bool detect_face(struct beauty_filter *f, const uint8_t *bgra,
 		return false;
 	}
 
-	if (f->dbg_left > 0) {
-		f->dbg_left--;
-		blog(LOG_INFO, "[face-beauty] dbg detect 输入 %dx%d rows=%d", (int)w,
-		     (int)h, faces.rows);
-	}
-
 	if (faces.rows <= 0)
 		return false;
 	int best = 0;
@@ -404,8 +308,6 @@ static void *beauty_create(obs_data_t *settings, obs_source_t *source)
 {
 	struct beauty_filter *f = new beauty_filter();
 	f->context = source;
-
-	fb_selftest();
 
 	char *errors = nullptr;
 	obs_enter_graphics();
@@ -458,8 +360,6 @@ static void *beauty_create(obs_data_t *settings, obs_source_t *source)
 
 	f->frame_idx = 0;
 	f->log_budget = 3;
-	f->dbg_left = 5;
-	f->dumped = false;
 	f->last_face_ns = 0;
 
 	beauty_update(f, settings);
@@ -591,59 +491,8 @@ static void do_detect(struct beauty_filter *f, obs_source_t *target,
 	float ncx = 0.0f, ncy = 0.0f, nw = 0.0f, nh = 0.0f;
 	bool got = detect_face(f, data, linesize, DET_W, DET_H, &ncx, &ncy,
 			       &nw, &nh);
-	if (!f->dumped && data) {
-		f->dumped = true;
-		FILE *fp = fopen("C:\\Users\\Public\\fbdet.ppm", "wb");
-		if (fp) {
-			fprintf(fp, "P6\n%d %d\n255\n", DET_W, DET_H);
-			for (uint32_t y = 0; y < DET_H; y++) {
-				const uint8_t *row = data + (size_t)y * linesize;
-				for (uint32_t x = 0; x < DET_W; x++) {
-					fputc(row[x * 4 + 0], fp);
-					fputc(row[x * 4 + 1], fp);
-					fputc(row[x * 4 + 2], fp);
-				}
-			}
-			fclose(fp);
-		}
-		blog(LOG_INFO, "[face-beauty] dbg dump ppm linesize=%u", linesize);
-	}
 	gs_stagesurface_unmap(f->stage);
 
-	/* dbg: 用纯白 sprite 测读回通路 */
-	if (f->dbg_left >= 5) {
-		gs_texrender_reset(f->small_tr);
-		if (gs_texrender_begin(f->small_tr, DET_W, DET_H)) {
-			struct vec4 cc;
-			vec4_set(&cc, 0.0f, 0.0f, 0.0f, 1.0f);
-			gs_clear(GS_CLEAR_COLOR, &cc, 0.0f, 0);
-			gs_matrix_push();
-			gs_matrix_identity();
-			gs_ortho(0.0f, (float)DET_W, 0.0f, (float)DET_H, -100.0f, 100.0f);
-			gs_draw_sprite(nullptr, 0, DET_W, DET_H);
-			gs_matrix_pop();
-			gs_texrender_end(f->small_tr);
-		}
-		gs_stage_texture(f->stage, gs_texrender_get_texture(f->small_tr));
-		uint8_t *d2 = nullptr;
-		uint32_t ls2 = 0;
-		if (gs_stagesurface_map(f->stage, &d2, &ls2)) {
-			FILE *fp = fopen("C:\\Users\\Public\\fbdet2.ppm", "wb");
-			if (fp) {
-				fprintf(fp, "P6\n%d %d\n255\n", DET_W, DET_H);
-				for (uint32_t y = 0; y < DET_H; y++) {
-					const uint8_t *row = d2 + (size_t)y * ls2;
-					for (uint32_t x = 0; x < DET_W; x++) {
-						fputc(row[x * 4 + 0], fp);
-						fputc(row[x * 4 + 1], fp);
-						fputc(row[x * 4 + 2], fp);
-					}
-				}
-				fclose(fp);
-			}
-			gs_stagesurface_unmap(f->stage);
-		}
-	}
 
 	int64_t now = os_gettime_ns();
 
