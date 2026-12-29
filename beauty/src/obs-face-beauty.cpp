@@ -68,7 +68,7 @@ struct VertIn {
 };
 
 struct VertOut {
-	float4 pos : SV_POSITION;
+	float4 pos : POSITION;
 	float2 uv  : TEXCOORD0;
 };
 
@@ -97,7 +97,7 @@ float skinMask(float3 c)
 	return saturate(m);
 }
 
-float4 PS(VertOut v) : SV_TARGET
+float4 PS(VertOut v) : TARGET
 {
 	float2 uv = v.uv;
 	float2 wuv = uv;
