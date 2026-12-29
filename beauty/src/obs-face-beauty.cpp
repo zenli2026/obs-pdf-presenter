@@ -25,7 +25,7 @@
 #include <cstdio>
 #include <string>
 
-#define PLUGIN_VERSION "1.0.0"
+#define PLUGIN_VERSION "1.0.1"
 
 /* 检测用小图尺寸 */
 #define DET_W 320
@@ -235,7 +235,7 @@ static void disp_build(struct beauty_filter *f)
 
 				float w = expf(-d2 * 2.1f);
 				/* 左颊(+x 方向为右)向右拉 = 脸更窄 */
-				ox += w * (float)(-side) * 0.030f;
+				ox += w * (float)side * 0.030f;
 				/* 下颌轻微上提，做出 V 脸 */
 				oy += w * 0.0045f;
 			}
