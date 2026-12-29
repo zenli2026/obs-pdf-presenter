@@ -37,7 +37,7 @@
 #endif
 
 #define PLUGIN_NAME    "obs-pdf-presenter"
-#define PLUGIN_VERSION "1.0.2"
+#define PLUGIN_VERSION "1.0.3"
 
 /* 悬浮控制窗消息/控件 ID */
 #define WM_CTRL_REFRESH (WM_USER + 10)
@@ -1199,12 +1199,10 @@ static void *create(obs_data_t *settings, obs_source_t *source)
 
 	obs_source_update(s->source, s->settings);
 
-	obs_hotkey_id hk_next = obs_hotkey_register_source(
-		source, "obs-pdf-presenter.next", obs_module_text("Hotkey.Next"),
-		hotkey_next, s);
-	obs_hotkey_id hk_prev = obs_hotkey_register_source(
-		source, "obs-pdf-presenter.prev", obs_module_text("Hotkey.Prev"),
-		hotkey_prev, s);
+	obs_hotkey_register_source(source, "obs-pdf-presenter.next",
+				   obs_module_text("Hotkey.Next"), hotkey_next, s);
+	obs_hotkey_register_source(source, "obs-pdf-presenter.prev",
+				   obs_module_text("Hotkey.Prev"), hotkey_prev, s);
 	obs_hotkey_register_source(source, "obs-pdf-presenter.show",
 				   obs_module_text("Hotkey.Show"), hotkey_show, s);
 	obs_hotkey_register_source(source, "obs-pdf-presenter.hide",
@@ -1213,9 +1211,6 @@ static void *create(obs_data_t *settings, obs_source_t *source)
 				   obs_module_text("Hotkey.Restart"),
 				   hotkey_restart, s);
 
-	/* 翻页默认绑 PageDown / PageUp（用户改过就不覆盖） */
-	bind_default_key(hk_next, "OBS_KEY_PAGEDOWN");
-	bind_default_key(hk_prev, "OBS_KEY_PAGEUP");
 	{
 		std::lock_guard<std::mutex> lk(g_src_mutex);
 		g_live_sources.push_back(s);
@@ -1259,6 +1254,46 @@ static bool registered = false;
 bool multiview_module_load(void);
 void multiview_module_unload(void);
 
+/* ---------- 全局翻页热键（PageDown / PageUp）：只翻当前场景里的演示文稿 ---------- */
+static obs_hotkey_id g_hk_next = OBS_INVALID_HOTKEY_ID;
+static obs_hotkey_id g_hk_prev = OBS_INVALID_HOTKEY_ID;
+
+static void global_step(int delta)
+{
+	std::vector<struct pdf_source *> list;
+	{
+		std::lock_guard<std::mutex> lk(g_src_mutex);
+		list = g_live_sources;
+	}
+	for (struct pdf_source *s : list) {
+		if (!s || !s->doc || s->pageCount <= 0)
+			continue;
+		if (!source_in_current_scene(s->source))
+			continue;
+		advance(s, delta);
+	}
+}
+
+static void global_hotkey_next(void *data, obs_hotkey_id id,
+			       obs_hotkey_t *hotkey, bool pressed)
+{
+	UNUSED_PARAMETER(data);
+	UNUSED_PARAMETER(id);
+	UNUSED_PARAMETER(hotkey);
+	if (pressed)
+		global_step(1);
+}
+
+static void global_hotkey_prev(void *data, obs_hotkey_id id,
+			       obs_hotkey_t *hotkey, bool pressed)
+{
+	UNUSED_PARAMETER(data);
+	UNUSED_PARAMETER(id);
+	UNUSED_PARAMETER(hotkey);
+	if (pressed)
+		global_step(-1);
+}
+
 bool obs_module_load(void)
 {
 	/* 定位插件目录，供 pdfium.dll 使用 */
@@ -1300,6 +1335,18 @@ bool obs_module_load(void)
 	obs_register_source(&source_info);
 	registered = true;
 	multiview_module_load();
+
+	/* 全局翻页热键，默认 PageDown / PageUp，只作用于当前场景里的演示文稿 */
+	g_hk_next = obs_hotkey_register_frontend(
+		"obs-pdf-presenter.global.next",
+		obs_module_text("Hotkey.GlobalNext"), global_hotkey_next,
+		nullptr);
+	g_hk_prev = obs_hotkey_register_frontend(
+		"obs-pdf-presenter.global.prev",
+		obs_module_text("Hotkey.GlobalPrev"), global_hotkey_prev,
+		nullptr);
+	bind_default_key(g_hk_next, "OBS_KEY_PAGEDOWN");
+	bind_default_key(g_hk_prev, "OBS_KEY_PAGEUP");
 
 	obs_frontend_add_event_callback(frontend_event_cb, nullptr);
 
