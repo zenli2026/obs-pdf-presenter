@@ -24,6 +24,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <shellapi.h>
 
 #include <atomic>
 #include <cstdio>
@@ -37,7 +38,7 @@
 #include <algorithm>
 
 #define PLUGIN_NAME "obs-web-remote"
-#define PLUGIN_VERSION "1.0.7"
+#define PLUGIN_VERSION "1.0.8"
 
 #define DEFAULT_PORT 8899
 #define THUMB_W 320
@@ -1271,6 +1272,80 @@ static void log_urls()
 	blog(LOG_INFO, "[web-remote] 本机打开：http://127.0.0.1:%d/", g_port);
 }
 
+/* 取本机第一个非回环 IPv4 地址作为遥控网址的主机 */
+static std::string lan_ip()
+{
+	std::string out;
+	char host[256];
+	if (gethostname(host, sizeof(host)) != 0)
+		return out;
+	struct addrinfo hints = {};
+	hints.ai_family = AF_INET;
+	hints.ai_socktype = SOCK_STREAM;
+	struct addrinfo *res = nullptr;
+	if (getaddrinfo(host, nullptr, &hints, &res) != 0)
+		return out;
+	for (struct addrinfo *p = res; p; p = p->ai_next) {
+		char ip[64] = {};
+		struct sockaddr_in *sa = (struct sockaddr_in *)p->ai_addr;
+		if (inet_ntop(AF_INET, &sa->sin_addr, ip, sizeof(ip)) &&
+		    strcmp(ip, "127.0.0.1") != 0) {
+			out = ip;
+			break;
+		}
+	}
+	freeaddrinfo(res);
+	return out;
+}
+
+static std::string remote_url()
+{
+	std::string ip = lan_ip();
+	if (ip.empty())
+		ip = "127.0.0.1";
+	return "http://" + ip + ":" + std::to_string(g_port) + "/";
+}
+
+/* ---------- 工具菜单项：一键打开 / 复制遥控网址 ---------- */
+static void menu_open_page(void *private_data)
+{
+	UNUSED_PARAMETER(private_data);
+	std::string url = remote_url();
+	wchar_t wurl[512] = {};
+	MultiByteToWideChar(CP_UTF8, 0, url.c_str(), -1, wurl, 511);
+	HINSTANCE r = ShellExecuteW(nullptr, L"open", wurl, nullptr, nullptr,
+				    SW_SHOWNORMAL);
+	blog(LOG_INFO, "[web-remote] 工具菜单：打开 %s (ret=%d)", url.c_str(),
+	     (int)(intptr_t)r);
+}
+
+static void menu_copy_url(void *private_data)
+{
+	UNUSED_PARAMETER(private_data);
+	std::string url = remote_url();
+	wchar_t wurl[512] = {};
+	int n = MultiByteToWideChar(CP_UTF8, 0, url.c_str(), -1, wurl, 511);
+	if (n <= 1)
+		return;
+	if (!OpenClipboard(nullptr))
+		return;
+	EmptyClipboard();
+	HGLOBAL h = GlobalAlloc(GMEM_MOVEABLE, (size_t)n * sizeof(wchar_t));
+	if (h) {
+		void *dst = GlobalLock(h);
+		if (dst) {
+			memcpy(dst, wurl, (size_t)n * sizeof(wchar_t));
+			GlobalUnlock(h);
+			if (!SetClipboardData(CF_UNICODETEXT, h))
+				GlobalFree(h);
+		} else {
+			GlobalFree(h);
+		}
+	}
+	CloseClipboard();
+	blog(LOG_INFO, "[web-remote] 工具菜单：已复制 %s", url.c_str());
+}
+
 static bool start_server()
 {
 	WSADATA wsa = {};
@@ -1335,6 +1410,15 @@ static void stop_server()
 bool obs_module_load(void)
 {
 	start_server();
+
+	/* 「工具」菜单里加两个按钮：打开遥控页面 / 复制网址 */
+	obs_frontend_add_tools_menu_item(obs_module_text("Menu.OpenPage"),
+					 menu_open_page, nullptr);
+	obs_frontend_add_tools_menu_item(obs_module_text("Menu.CopyUrl"),
+					 menu_copy_url, nullptr);
+	blog(LOG_INFO, "[web-remote] 已添加「工具」菜单项：%s / %s",
+	     obs_module_text("Menu.OpenPage"), obs_module_text("Menu.CopyUrl"));
+
 	blog(LOG_INFO, "[web-remote] 网页远程控制插件已加载 (v%s)",
 	     PLUGIN_VERSION);
 	return true;
