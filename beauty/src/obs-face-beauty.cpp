@@ -25,7 +25,7 @@
 #include <cstdio>
 #include <string>
 
-#define PLUGIN_VERSION "1.0.5"
+#define PLUGIN_VERSION "1.0.6"
 
 /* 检测用小图尺寸 */
 #define DET_W 320
@@ -200,6 +200,15 @@ struct beauty_filter {
 	float chin;      /* 下巴上提 0~1.5 */
 	float forehead;  /* 额头收窄 0~1.5 */
 	float small_face;/* 整脸收窄（小脸）0~1.5 */
+	float fh_pos;    /* 额头带中心（脸的半高单位） */
+	float cheek_pos; /* 颧骨带中心 */
+	float jaw_pos;   /* 下颌带中心 */
+	float chin_pos;  /* 提下巴带中心 */
+	float inner;     /* 内侧（鼻子）不动区半宽 0~1 */
+	float small_scope; /* 小脸椭圆范围倍数 */
+	float box_y;     /* 检测框纵向偏移（占框高的比例） */
+	float box_h;     /* 检测框高度缩放 */
+	float box_w;     /* 检测框宽度缩放 */
 	bool showbox;
 
 	bool have_face;
@@ -240,6 +249,14 @@ static inline float fb_sstep(float e0, float e1, float x)
 	return t * t * (3.0f - 2.0f * t);
 }
 
+/* 一段纵向作用带：中心 c，半宽 hw，两侧柔和过渡 soft（都以脸的半高为单位） */
+static inline float fb_band(float dy, float c, float hw, float soft)
+{
+	float a = fb_sstep(c - hw - soft, c - hw, dy);
+	float b = 1.0f - fb_sstep(c + hw, c + hw + soft, dy);
+	return a * b;
+}
+
 static void disp_build(struct beauty_filter *f)
 {
 	const float inv = 1.0f / (2.0f * MAX_SHIFT);
@@ -249,54 +266,58 @@ static void disp_build(struct beauty_filter *f)
 		return;
 	}
 
-	const float fx = f->cx, fy = f->cy;
-	const float hw = f->fw * 0.5f, hh = f->fh * 0.5f;
+	/* 检测框可微调：纵向偏移（对齐眉眼/下巴）、高度缩放、宽度缩放 */
+	const float fy = f->cy + f->box_y * f->fh;
+	const float fx = f->cx;
+	const float hw = f->fw * 0.5f * f->box_w;
+	const float hh = f->fh * 0.5f * f->box_h;
+	if (hw < 1e-4f || hh < 1e-4f) {
+		disp_clear(f);
+		return;
+	}
 	const float weight = f->slim * f->face_w;
 
 	for (int y = 0; y < DISP_H; y++) {
 		float v = ((float)y + 0.5f) / (float)DISP_H;
-		float dy = (v - fy) / hh; /* -1=额头 0=脸中 1=下巴 */
+		float dy = (v - fy) / hh; /* -1=脸框上沿 0=脸中 1=下巴 */
 
-		/* 分两段控制：颧骨段(dy -0.10 ~ 0.55)、下颌段(dy 0.15 ~ 1.0)，
-		   两段重叠处权重相加，过渡连续 */
-		float wcheek = fb_sstep(-0.10f, 0.22f, dy) *
-			       (1.0f - fb_sstep(0.40f, 0.72f, dy)) * f->cheek;
-		float wjaw = fb_sstep(0.12f, 0.52f, dy) *
-			     (1.0f - fb_sstep(0.95f, 1.50f, dy)) * f->jaw;
-		float wv = wcheek + wjaw;
+		/* 四段作用带，中心与强度都可调，重叠处权重相加，保证连续 */
+		float wfh = fb_band(dy, f->fh_pos, 0.26f, 0.24f) * f->forehead;
+		float wck = fb_band(dy, f->cheek_pos, 0.30f, 0.26f) * f->cheek;
+		float wjw = fb_band(dy, f->jaw_pos, 0.30f, 0.26f) * f->jaw;
+		float wv = wfh + wck + wjw;
 
-		/* 下巴上提的纵向权重，单独一路 */
-		float wchin = fb_sstep(0.30f, 0.90f, dy) *
-			      (1.0f - fb_sstep(1.00f, 1.60f, dy)) * f->chin;
-
-		/* 额头段：眉毛以上到发际线 */
-		float wfh = fb_sstep(-1.00f, -0.72f, dy) *
-			    (1.0f - fb_sstep(-0.32f, 0.02f, dy)) * f->forehead;
+		/* 下巴上提单独一路 */
+		float wchin = fb_band(dy, f->chin_pos, 0.20f, 0.26f) * f->chin;
 
 		for (int x = 0; x < DISP_W; x++) {
 			float u = ((float)x + 0.5f) / (float)DISP_W;
 			float dx = (u - fx) / hw; /* -1~1 是脸的宽度范围 */
 			float ox = 0.0f, oy = 0.0f;
 
-			/* 整脸收窄（小脸）：以脸为中心的椭圆权重，整张脸一起内收 */
+			/* 整脸收窄（小脸）：以脸为中心的椭圆权重 */
 			float wsm = 0.0f;
 			if (f->small_face > 0.0001f) {
-				float rf = sqrtf(dx * dx / 1.15f + dy * dy / 1.55f);
+				float rx = 1.15f * f->small_scope;
+				float ry = 1.55f * f->small_scope;
+				float rf = sqrtf(dx * dx / (rx * rx) +
+						 dy * dy / (ry * ry));
 				wsm = (1.0f - fb_sstep(0.72f, 1.12f, rf)) *
 				      f->small_face;
 			}
 
-			float wvt = wv + wfh + wsm;
+			float wvt = wv + wsm;
 
-			if ((wvt > 0.0001f || wchin > 0.0001f) && dx > -2.2f &&
-			    dx < 2.2f) {
-				/* 横向：中线附近权重低（不动），越靠颊边越大，
-				   外侧用平方衰减平滑收尾 */
+			if ((wvt > 0.0001f || wchin > 0.0001f) && dx > -2.4f &&
+			    dx < 2.4f) {
 				float ax = dx < 0.0f ? -dx : dx;
+				/* 外侧平滑收尾 */
 				float wx = 1.0f - ax * 0.5f; /* 到 2.0 处为 0 */
 				wx = wx > 0.0f ? wx * wx : 0.0f;
+				/* 内侧保护：鼻子/人中所在一小段完全不动 */
+				float wp = fb_sstep(f->inner, f->inner + 0.30f, ax);
 
-				float w = wvt * wx * weight;
+				float w = wvt * wx * wp * weight;
 				/* 采样位移为正 → 画面内容朝中轴内收（右侧取正、左侧取负） */
 				ox = dx * 1.3f * w * ax * hw;
 				if (ox > 0.045f)
@@ -490,6 +511,29 @@ static void beauty_update(void *data, obs_data_t *settings)
 	f->forehead = (float)obs_data_get_double(settings, "forehead") / 100.0f;
 	f->small_face = (float)obs_data_get_double(settings, "small_face") / 100.0f;
 
+	/* 位置：滑杆 0~100 表示「从发际线到下巴」的纵向位置，50 约等于脸中 */
+	f->fh_pos = ((float)obs_data_get_double(settings, "fh_pos") - 50.0f) /
+		    50.0f;
+	f->cheek_pos =
+		((float)obs_data_get_double(settings, "cheek_pos") - 50.0f) / 50.0f;
+	f->jaw_pos =
+		((float)obs_data_get_double(settings, "jaw_pos") - 50.0f) / 50.0f;
+	f->chin_pos = ((float)obs_data_get_double(settings, "chin_pos") - 50.0f) /
+		      50.0f;
+
+	f->inner = (float)obs_data_get_double(settings, "inner") / 100.0f;
+	f->small_scope =
+		(float)obs_data_get_double(settings, "small_scope") / 100.0f;
+	f->box_y = (float)obs_data_get_double(settings, "box_y") / 200.0f;
+	f->box_h = (float)obs_data_get_double(settings, "box_h") / 100.0f;
+	f->box_w = (float)obs_data_get_double(settings, "box_w") / 100.0f;
+	if (f->box_h < 0.3f)
+		f->box_h = 0.3f;
+	if (f->box_w < 0.3f)
+		f->box_w = 0.3f;
+	if (f->small_scope < 0.2f)
+		f->small_scope = 0.2f;
+
 	/* 预设直接覆盖分段参数；只有「自定义」才用滑杆 */
 	switch (f->preset) {
 	case 0: /* 自然窄脸：只轻收两颊，V 形很淡 */
@@ -498,6 +542,10 @@ static void beauty_update(void *data, obs_data_t *settings)
 		f->chin = 0.40f;
 		f->forehead = 0.35f;
 		f->small_face = 0.30f;
+		f->fh_pos = -0.62f;
+		f->cheek_pos = 0.02f;
+		f->jaw_pos = 0.58f;
+		f->chin_pos = 0.86f;
 		break;
 	case 1: /* 精致 V：颧骨少动，重点收下颌 */
 		f->cheek = 0.35f;
@@ -505,6 +553,10 @@ static void beauty_update(void *data, obs_data_t *settings)
 		f->chin = 0.80f;
 		f->forehead = 0.30f;
 		f->small_face = 0.25f;
+		f->fh_pos = -0.62f;
+		f->cheek_pos = 0.02f;
+		f->jaw_pos = 0.58f;
+		f->chin_pos = 0.86f;
 		break;
 	case 2: /* 强力 V：整体收窄 + 下颌上提 */
 		f->cheek = 0.60f;
@@ -512,6 +564,10 @@ static void beauty_update(void *data, obs_data_t *settings)
 		f->chin = 1.10f;
 		f->forehead = 0.55f;
 		f->small_face = 0.55f;
+		f->fh_pos = -0.62f;
+		f->cheek_pos = 0.02f;
+		f->jaw_pos = 0.58f;
+		f->chin_pos = 0.86f;
 		break;
 	case 3: /* 小翘下巴：下颌收一点，下巴提得多 */
 		f->cheek = 0.25f;
@@ -519,6 +575,10 @@ static void beauty_update(void *data, obs_data_t *settings)
 		f->chin = 1.40f;
 		f->forehead = 0.20f;
 		f->small_face = 0.20f;
+		f->fh_pos = -0.62f;
+		f->cheek_pos = 0.02f;
+		f->jaw_pos = 0.58f;
+		f->chin_pos = 0.92f;
 		break;
 	case 4: /* 小脸（整脸等比收窄，不动下巴线条） */
 		f->cheek = 0.0f;
@@ -526,6 +586,10 @@ static void beauty_update(void *data, obs_data_t *settings)
 		f->chin = 0.0f;
 		f->forehead = 0.0f;
 		f->small_face = 1.00f;
+		f->fh_pos = -0.62f;
+		f->cheek_pos = 0.02f;
+		f->jaw_pos = 0.58f;
+		f->chin_pos = 0.86f;
 		break;
 	case 5: /* 额头窄脸：收额头与颧骨，下颌轻收 */
 		f->cheek = 0.55f;
@@ -533,6 +597,10 @@ static void beauty_update(void *data, obs_data_t *settings)
 		f->chin = 0.35f;
 		f->forehead = 1.10f;
 		f->small_face = 0.15f;
+		f->fh_pos = -0.70f;
+		f->cheek_pos = -0.10f;
+		f->jaw_pos = 0.58f;
+		f->chin_pos = 0.86f;
 		break;
 	default: /* 自定义，沿用滑杆 */
 		break;
@@ -554,6 +622,15 @@ static void beauty_get_defaults(obs_data_t *settings)
 	obs_data_set_default_double(settings, "chin", 80.0);
 	obs_data_set_default_double(settings, "forehead", 30.0);
 	obs_data_set_default_double(settings, "small_face", 25.0);
+	obs_data_set_default_double(settings, "fh_pos", 19.0);
+	obs_data_set_default_double(settings, "cheek_pos", 51.0);
+	obs_data_set_default_double(settings, "jaw_pos", 79.0);
+	obs_data_set_default_double(settings, "chin_pos", 93.0);
+	obs_data_set_default_double(settings, "inner", 25.0);
+	obs_data_set_default_double(settings, "small_scope", 100.0);
+	obs_data_set_default_double(settings, "box_y", 0.0);
+	obs_data_set_default_double(settings, "box_h", 100.0);
+	obs_data_set_default_double(settings, "box_w", 100.0);
 }
 
 static obs_properties_t *beauty_get_properties(void *data)
@@ -592,6 +669,41 @@ static obs_properties_t *beauty_get_properties(void *data)
 					u8"整脸收窄・小脸（自定义用）", 0.0,
 					150.0, 1.0);
 
+	obs_properties_add_text(p, "hint_pos",
+				u8"— 作用位置：0=发际线，50=脸中（眼鼻之间），100=下巴 —",
+				OBS_TEXT_INFO);
+	obs_properties_add_float_slider(p, "fh_pos",
+					u8"额头位置（自定义用）", 0.0,
+					100.0, 1.0);
+	obs_properties_add_float_slider(p, "cheek_pos",
+					u8"颧骨位置（自定义用）", 0.0,
+					100.0, 1.0);
+	obs_properties_add_float_slider(p, "jaw_pos",
+					u8"下颌位置（自定义用）", 0.0,
+					100.0, 1.0);
+	obs_properties_add_float_slider(p, "chin_pos",
+					u8"下巴位置（自定义用）", 0.0,
+					100.0, 1.0);
+	obs_properties_add_float_slider(p, "inner",
+					u8"内侧保护・鼻子不动区宽度（自定义用）", 0.0,
+					100.0, 1.0);
+	obs_properties_add_float_slider(p, "small_scope",
+					u8"小脸作用范围（自定义用）", 40.0,
+					200.0, 1.0);
+
+	obs_properties_add_text(p, "hint_box",
+				u8"— 人脸框微调：位置不对时先调这里，再调上面的分区 —",
+				OBS_TEXT_INFO);
+	obs_properties_add_float_slider(p, "box_y",
+					u8"检测框上/下偏移", -50.0,
+					50.0, 1.0);
+	obs_properties_add_float_slider(p, "box_h",
+					u8"检测框高度缩放", 50.0,
+					200.0, 1.0);
+	obs_properties_add_float_slider(p, "box_w",
+					u8"检测框宽度缩放", 50.0,
+					200.0, 1.0);
+
 	obs_properties_add_float_slider(p, "smooth",
 					u8"磨皮",
 					0.0, 100.0, 1.0);
@@ -611,7 +723,7 @@ static obs_properties_t *beauty_get_properties(void *data)
 				u8"显示检测框（调试）");
 
 	obs_properties_add_text(p, "hint",
-				u8"窄脸靠自动检测人脸：「窄脸模式」选好风格后用「瘦脸总强度」调幅度；选「自定义」时下面五个滑杆才生效（颧骨/下颌/下巴/额头/整脸）。检测不到人脸时只做磨皮/美白。",
+				u8"窄脸靠自动检测人脸：「窄脸模式」选风格 → 用「瘦脸总强度」调幅度；选「自定义」时下面所有滑杆生效（各分区强度、位置、内侧保护、小脸范围、检测框微调）。检测不到人脸时只做磨皮/美白。",
 				OBS_TEXT_INFO);
 	return p;
 }
