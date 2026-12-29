@@ -227,6 +227,7 @@ static void fb_selftest(void)
 		const char *src;
 	} tests[] = {{"T1-minimal", FB_TEST1}, {"T2-func", FB_TEST2},
 		     {"T3-branch", FB_TEST3}};
+	obs_enter_graphics();
 	for (size_t i = 0; i < sizeof(tests) / sizeof(tests[0]); i++) {
 		char *err = nullptr;
 		gs_effect_t *eff = gs_effect_create(tests[i].src, "selftest.effect", &err);
@@ -236,6 +237,7 @@ static void fb_selftest(void)
 			gs_effect_destroy(eff);
 		bfree(err);
 	}
+	obs_leave_graphics();
 }
 
 /* ------------------------------------------------------------------ */
@@ -398,7 +400,9 @@ static void *beauty_create(obs_data_t *settings, obs_source_t *source)
 	fb_selftest();
 
 	char *errors = nullptr;
+	obs_enter_graphics();
 	f->effect = gs_effect_create(EFFECT_SRC, "face_beauty.effect", &errors);
+	obs_leave_graphics();
 	if (!f->effect) {
 		blog(LOG_ERROR, "[face-beauty] 着色器编译失败: %s",
 		     errors ? errors : "(无信息)");
@@ -418,6 +422,7 @@ static void *beauty_create(obs_data_t *settings, obs_source_t *source)
 	f->p_facebox = gs_effect_get_param_by_name(f->effect, "faceBox");
 	f->p_disp = gs_effect_get_param_by_name(f->effect, "disp");
 
+	obs_enter_graphics();
 	f->disp_tex = gs_texture_create(DISP_W, DISP_H, GS_RGBA, 1, nullptr,
 					GS_DYNAMIC);
 	disp_clear(f);
@@ -425,6 +430,7 @@ static void *beauty_create(obs_data_t *settings, obs_source_t *source)
 
 	f->small_tr = gs_texrender_create(GS_RGBA, GS_ZS_NONE);
 	f->stage = gs_stagesurface_create(DET_W, DET_H, GS_RGBA);
+	obs_leave_graphics();
 
 	/* 人脸模型 */
 	char *model_path = obs_module_file("face_detection_yunet_2023mar.onnx");
@@ -461,6 +467,7 @@ static void beauty_destroy(void *data)
 
 	f->det.reset();
 
+	obs_enter_graphics();
 	if (f->stage)
 		gs_stagesurface_destroy(f->stage);
 	if (f->small_tr)
@@ -469,6 +476,7 @@ static void beauty_destroy(void *data)
 		gs_texture_destroy(f->disp_tex);
 	if (f->effect)
 		gs_effect_destroy(f->effect);
+	obs_leave_graphics();
 
 	delete f;
 }
