@@ -152,6 +152,92 @@ technique Draw
 }
 )OBS";
 
+/* ---- 临时自检：定位哪种写法让 OBS 着色器解析失败 ---- */
+#define FB_TEST1 R"OBS(
+uniform float4x4 ViewProj;
+uniform texture2d image;
+sampler_state def_sampler { Filter = Linear; AddressU = Clamp; AddressV = Clamp; };
+struct VertIn { float4 pos : POSITION; float2 uv : TEXCOORD0; };
+struct VertOut { float4 pos : POSITION; float2 uv : TEXCOORD0; };
+VertOut VS(VertIn v) { VertOut o; o.pos = mul(float4(v.pos.xyz, 1.0), ViewProj); o.uv = v.uv; return o; }
+float4 PS(VertOut v) : TARGET { return image.Sample(def_sampler, v.uv); }
+technique Draw { pass { vertex_shader = VS(v); pixel_shader = PS(v); } }
+)OBS"
+
+#define FB_TEST2 R"OBS(
+uniform float4x4 ViewProj;
+uniform texture2d image;
+uniform texture2d disp;
+uniform float4 faceBox;
+sampler_state def_sampler { Filter = Linear; AddressU = Clamp; AddressV = Clamp; };
+struct VertIn { float4 pos : POSITION; float2 uv : TEXCOORD0; };
+struct VertOut { float4 pos : POSITION; float2 uv : TEXCOORD0; };
+VertOut VS(VertIn v) { VertOut o; o.pos = mul(float4(v.pos.xyz, 1.0), ViewProj); o.uv = v.uv; return o; }
+float3 sampleImg(float2 uv) { return image.Sample(def_sampler, uv).rgb; }
+float skinMask(float3 c)
+{
+	float y = dot(c, float3(0.299, 0.587, 0.114));
+	float cb = (c.b - y) * 0.564 + 0.5;
+	float cr = (c.r - y) * 0.713 + 0.5;
+	float m = 1.0;
+	m *= smoothstep(0.06, 0.16, y) * (1.0 - smoothstep(0.92, 1.0, y));
+	m *= smoothstep(0.26, 0.35, cb) * (1.0 - smoothstep(0.52, 0.60, cb));
+	return saturate(m);
+}
+float4 PS(VertOut v) : TARGET { return float4(sampleImg(v.uv) * skinMask(sampleImg(v.uv)), 1.0); }
+technique Draw { pass { vertex_shader = VS(v); pixel_shader = PS(v); } }
+)OBS"
+
+#define FB_TEST3 R"OBS(
+uniform float4x4 ViewProj;
+uniform texture2d image;
+uniform texture2d disp;
+uniform float slim;
+uniform float maxShift;
+uniform float showBox;
+uniform float4 faceBox;
+sampler_state def_sampler { Filter = Linear; AddressU = Clamp; AddressV = Clamp; };
+struct VertIn { float4 pos : POSITION; float2 uv : TEXCOORD0; };
+struct VertOut { float4 pos : POSITION; float2 uv : TEXCOORD0; };
+VertOut VS(VertIn v) { VertOut o; o.pos = mul(float4(v.pos.xyz, 1.0), ViewProj); o.uv = v.uv; return o; }
+float4 PS(VertOut v) : TARGET
+{
+	float2 uv = v.uv;
+	float2 wuv = uv;
+	if (slim > 0.001) {
+		float2 d = (disp.Sample(def_sampler, uv).rg - 0.5) * 2.0 * maxShift;
+		wuv = uv + d * slim;
+	}
+	float3 o = image.Sample(def_sampler, wuv).rgb;
+	if (showBox > 0.5 && faceBox.z > 0.0001) {
+		float2 p = (wuv - faceBox.xy) / max(faceBox.zw, float2(0.00001, 0.00001));
+		float e = max(abs(p.x), abs(p.y));
+		if (e > 0.96 && e < 1.06)
+			o = lerp(o, float3(0.1, 1.0, 0.3), 0.85);
+	}
+	return float4(saturate(o), 1.0);
+}
+technique Draw { pass { vertex_shader = VS(v); pixel_shader = PS(v); } }
+)OBS"
+
+static void fb_selftest(void)
+{
+	const struct {
+		const char *tag;
+		const char *src;
+	} tests[] = {{"T1-minimal", FB_TEST1}, {"T2-func", FB_TEST2},
+		     {"T3-branch", FB_TEST3}};
+	for (size_t i = 0; i < sizeof(tests) / sizeof(tests[0]); i++) {
+		char *err = nullptr;
+		gs_effect_t *eff = gs_effect_create(tests[i].src, "selftest.effect", &err);
+		blog(LOG_INFO, "[face-beauty] selftest %s: %s %s", tests[i].tag,
+		     eff ? "OK" : "FAIL", err ? err : "");
+		if (eff)
+			gs_effect_destroy(eff);
+		bfree(err);
+	}
+}
+
 /* ------------------------------------------------------------------ */
 struct beauty_filter {
 	obs_source_t *context;
@@ -308,6 +394,8 @@ static void *beauty_create(obs_data_t *settings, obs_source_t *source)
 {
 	struct beauty_filter *f = new beauty_filter();
 	f->context = source;
+
+	fb_selftest();
 
 	char *errors = nullptr;
 	f->effect = gs_effect_create(EFFECT_SRC, "face_beauty.effect", &errors);
