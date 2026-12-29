@@ -31,5 +31,5 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: obs-web-remote-windows-x64
-          path: web-remote/release/obs-web-remote-1.0.1-windows-x64.zip
+          path: web-remote/release/obs-web-remote-1.0.2-windows-x64.zip
           if-no-files-found: error

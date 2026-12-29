@@ -36,7 +36,7 @@
 #include <algorithm>
 
 #define PLUGIN_NAME "obs-web-remote"
-#define PLUGIN_VERSION "1.0.1"
+#define PLUGIN_VERSION "1.0.2"
 
 #define DEFAULT_PORT 8899
 #define THUMB_W 320
@@ -513,6 +513,42 @@ static const char *PAGE_HTML =
 	"#rt{flex:none;font-size:13px;color:#ffb4b4;background:#2b2528;"
 	"border:0;border-radius:20px;padding:8px 12px;font-family:inherit}"
 	"#rt:disabled{color:#5a5f66;background:#202328}"
+	"[hidden]{display:none!important}"
+	".tabs{display:flex;gap:8px;margin:0 0 12px}"
+	".tab{flex:1;padding:9px 0;border:0;border-radius:10px;background:#212429;"
+	"color:#9aa0a6;font:inherit;font-size:14px;font-weight:600}"
+	".tab.on{background:#2b2528;color:#ffb4b4}"
+	"#flowBar{display:flex;align-items:center;gap:10px;margin-bottom:10px}"
+	"#flowTitle{flex:1;font-size:12px;color:#8b9096}"
+	"#flowEdit,#flowAdd,#flowSave,#flowCancel{border:0;border-radius:20px;"
+	"padding:8px 12px;font:inherit;font-size:13px;background:#212429;"
+	"color:#e8eaed}"
+	"#flowSave{background:#2e9e5b;color:#fff}"
+	".seg{display:flex;gap:8px;align-items:stretch;margin-bottom:8px}"
+	".seg .tm{flex:none;width:50px;text-align:right;font-size:12px;"
+	"color:#8b9096;padding-top:14px;font-variant-numeric:tabular-nums}"
+	".seg .ln{flex:none;width:2px;background:#2c3138;position:relative}"
+	".seg .ln:before{content:'';position:absolute;left:-4px;top:12px;"
+	"width:10px;height:10px;border-radius:50%;background:#3a3f46}"
+	".seg.live .ln:before{background:#ff4d4d}"
+	".seg .bd{flex:1;background:#212429;border-radius:10px;padding:9px 12px;"
+	"border-left:3px solid transparent;transition:.12s}"
+	".seg.live .bd{border-left-color:#ff4d4d;background:#2b2528}"
+	".seg:active .bd{transform:scale(.99)}"
+	".seg .nm{font-weight:600;font-size:15px;word-break:break-all}"
+	".seg .sc{font-size:12px;color:#9aa0a6;margin-top:3px;word-break:break-all}"
+	".seg .sc b{color:#ffb4b4;font-weight:600}"
+	"#flowRows .frow{display:flex;gap:6px;margin-bottom:8px;align-items:center}"
+	"#flowRows input,#flowRows select{background:#16181c;border:1px solid #2c3138;"
+	"border-radius:8px;color:#e8eaed;font:inherit;font-size:13px;padding:8px;"
+	"min-width:0}"
+	"#flowRows input.t{width:64px;flex:none;text-align:center}"
+	"#flowRows input.n{flex:1}"
+	"#flowRows select{flex:1}"
+	".del{flex:none;border:0;background:#2b2528;color:#ff8b8b;"
+	"border-radius:8px;width:34px;height:34px;font-size:16px}"
+	"#flowEditor{margin-top:10px;border-top:1px solid #262a30;padding-top:12px}"
+	"#flowEditor .frow:last-child{margin-bottom:0}"
 	"#grid{display:grid;gap:10px;grid-template-columns:repeat(2,1fr)}"
 	"@media(min-width:720px){#grid{grid-template-columns:repeat(4,1fr)}}"
 	"@media(min-width:1100px){#grid{grid-template-columns:repeat(6,1fr)}}"
@@ -552,7 +588,18 @@ static const char *PAGE_HTML =
 	"<header><div id=\"cur\">当前输出：<b>--</b></div>"
 	"<label id=\"tgl\"><input type=\"checkbox\" id=\"thumb\">缩略图</label>"
 	"<button id=\"rt\" disabled>刷新</button>"
-	"</header><div id=\"grid\"></div>"
+	"</header>"
+	"<div class=\"tabs\"><button class=\"tab on\" data-tab=\"scenes\">场景</button>"
+	"<button class=\"tab\" data-tab=\"flow\">流程</button></div>"
+	"<div id=\"scenesView\"><div id=\"grid\"></div></div>"
+	"<div id=\"flowView\" hidden>"
+	"<div id=\"flowBar\"><span id=\"flowTitle\"></span>"
+	"<button id=\"flowEdit\">编辑</button></div>"
+	"<div id=\"flowList\"></div>"
+	"<div id=\"flowEditor\" hidden><div id=\"flowRows\"></div>"
+	"<div class=\"frow\"><button id=\"flowAdd\">＋ 添加环节</button>"
+	"<button id=\"flowSave\">保存</button>"
+	"<button id=\"flowCancel\">取消</button></div></div></div>"
 	"<div id=\"sheet\"><h3><b id=\"sheetTitle\">场景</b>"
 	"<span id=\"sheetClose\">关闭</span></h3><div id=\"rows\"></div></div>"
 	"<footer>obs-web-remote</footer><script>"
@@ -641,9 +688,100 @@ static const char *PAGE_HTML =
 	"document.getElementById('thumb').onchange=function(e){"
 	"showThumb=e.target.checked;render();};"
 	"document.getElementById('rt').onclick=refreshThumbs;"
+	"var flow={items:[]},flowEditing=false,flowDraft=[];"
+	"function loadFlow(){return api('/api/flow').then(function(r){"
+	"return r.json()}).then(function(j){"
+	"flow=(j&&j.items)?j:{items:[]};renderFlow();}).catch(function(){"
+	"flow={items:[]};renderFlow();})}"
+	"function sceneNames(){var a=[];if(state)state.scenes.forEach(function(s){"
+	"a.push(s.name)});return a}"
+	"function renderFlow(){"
+	"var list=document.getElementById('flowList');var items=flow.items||[];"
+	"document.getElementById('flowTitle').textContent='共 '+items.length+' 个环节';"
+	"if(!items.length){list.innerHTML='<div class=\"empty\">还没有流程，"
+	"点右上「编辑」先把环节填进来</div>';return;}"
+	"var h='';"
+	"items.forEach(function(it,i){"
+	"var sc=it.s||'';var live=!!(state&&sc&&state.current===sc);"
+	"h+='<div class=\"seg'+(live?' live':'')+'\" data-seg=\"'+i+'\">';"
+	"h+='<div class=\"tm\">'+(it.t?esc(it.t):'--:--')+'</div>';"
+	"h+='<div class=\"ln\"></div><div class=\"bd\"><div class=\"nm\">'"
+	"+esc(it.n||('环节 '+(i+1)))+'</div>';"
+	"h+=sc?('<div class=\"sc\">场景：<b>'+esc(sc)+'</b>'"
+	"+(live?' ● 输出中':'')+'</div>'):'<div class=\"sc\">未关联场景</div>';"
+	"h+='</div></div>';"
+	"});"
+	"list.innerHTML=h;"
+	"}"
+	"document.getElementById('flowList').addEventListener('click',function(e){"
+	"var seg=e.target.closest('[data-seg]');if(!seg||flowEditing)return;"
+	"var it=(flow.items||[])[+seg.getAttribute('data-seg')];if(!it)return;"
+	"if(!it.s){alert('这个环节还没关联场景');return;}"
+	"api('/api/scene?name='+encodeURIComponent(it.s)).then(function(){"
+	"if(state){state.scenes.forEach(function(x){x.current=(x.name===it.s)});"
+	"state.current=it.s;}"
+	"renderFlow();}).catch(function(){});});"
+	"function renderEditor(){"
+	"var box=document.getElementById('flowRows');var names=sceneNames();var h='';"
+	"flowDraft.forEach(function(it,i){"
+	"h+='<div class=\"frow\">';"
+	"h+='<input class=\"t\" data-i=\"'+i+'\" data-f=\"t\" value=\"'+esc(it.t||'')"
+	"+'\" placeholder=\"14:05\">';"
+	"h+='<input class=\"n\" data-i=\"'+i+'\" data-f=\"n\" value=\"'+esc(it.n||'')"
+	"+'\" placeholder=\"环节名称\">';"
+	"h+='<select data-i=\"'+i+'\" data-f=\"s\"><option value=\"\">（不关联）</option>';"
+	"names.forEach(function(nm){h+='<option value=\"'+esc(nm)+'\"'"
+	"+(nm===it.s?' selected':'')+'>'+esc(nm)+'</option>'});"
+	"h+='</select><button class=\"del\" data-del=\"'+i+'\">×</button></div>';"
+	"});"
+	"box.innerHTML=h;"
+	"}"
+	"function syncDraft(e){"
+	"var el=e.target;if(!el.getAttribute)return;"
+	"var i=+el.getAttribute('data-i');var f=el.getAttribute('data-f');"
+	"if(!f||isNaN(i)||!flowDraft[i])return;flowDraft[i][f]=el.value;"
+	"}"
+	"document.getElementById('flowRows').addEventListener('input',syncDraft);"
+	"document.getElementById('flowRows').addEventListener('change',syncDraft);"
+	"document.getElementById('flowRows').addEventListener('click',function(e){"
+	"var b=e.target.closest('[data-del]');if(!b)return;"
+	"flowDraft.splice(+b.getAttribute('data-del'),1);renderEditor();});"
+	"function openEditor(){"
+	"flowEditing=true;"
+	"flowDraft=(flow.items||[]).map(function(x){"
+	"return {t:x.t||'',n:x.n||'',s:x.s||''}});"
+	"document.getElementById('flowEditor').hidden=false;"
+	"document.getElementById('flowEdit').textContent='取消';renderEditor();}"
+	"function closeEditor(){flowEditing=false;"
+	"document.getElementById('flowEditor').hidden=true;"
+	"document.getElementById('flowEdit').textContent='编辑';}"
+	"document.getElementById('flowEdit').onclick=function(){"
+	"if(flowEditing)closeEditor();else openEditor();};"
+	"document.getElementById('flowCancel').onclick=closeEditor;"
+	"document.getElementById('flowAdd').onclick=function(){"
+	"flowDraft.push({t:'',n:'',s:(state?state.current:'')});renderEditor();};"
+	"document.getElementById('flowSave').onclick=function(){"
+	"var items=flowDraft.filter(function(x){"
+	"return (x.n||'').trim()!==''||(x.s||'').trim()!==''});"
+	"fetch('/api/flow',{method:'POST',"
+	"headers:{'Content-Type':'text/plain;charset=UTF-8'},"
+	"body:JSON.stringify({items:items})}).then(function(r){return r})"
+	".then(function(){flow={items:items};closeEditor();renderFlow();})"
+	".catch(function(){alert('保存失败，确认 OBS 还开着再试')});};"
+	"Array.prototype.forEach.call(document.querySelectorAll('.tab'),"
+	"function(b){b.onclick=function(){"
+	"Array.prototype.forEach.call(document.querySelectorAll('.tab'),"
+	"function(x){x.classList.remove('on')});"
+	"b.classList.add('on');var t=b.getAttribute('data-tab');"
+	"document.getElementById('scenesView').hidden=(t!=='scenes');"
+	"document.getElementById('flowView').hidden=(t!=='flow');"
+	"if(t==='flow'){renderFlow();}else{render();}"
+	"};});"
 	"function tick(){api('/api/state').then(function(r){return r.json()})"
-	".then(function(j){state=j;render();}).catch(function(){})}"
-	"tick();setInterval(tick,1500);"
+	".then(function(j){state=j;render();"
+	"if(!document.getElementById('flowView').hidden)renderFlow();"
+	"}).catch(function(){})}"
+	"loadFlow();tick();setInterval(tick,1500);"
 	"</script></body></html>";
 
 static void send_all(SOCKET s, const void *data, size_t len)
@@ -674,6 +812,71 @@ static void send_response(SOCKET s, const char *type,
 		send_all(s, body, len);
 }
 
+/* ============================ 流程（rundown）存储 ============================ */
+
+/* 存到 %APPDATA%\obs-studio\plugin_config\obs-web-remote\flow.json，
+   页面 POST 什么 JSON 就原样存什么，服务端不解析、只负责落盘与回读 */
+static std::string flow_file_path()
+{
+	const char *appdata = getenv("APPDATA");
+	std::string base =
+		appdata ? std::string(appdata) : std::string(".");
+	base += "\\obs-studio\\plugin_config";
+	CreateDirectoryA(base.c_str(), nullptr);
+	base += "\\obs-web-remote";
+	CreateDirectoryA(base.c_str(), nullptr);
+	return base + "\\flow.json";
+}
+
+static std::string read_flow_file()
+{
+	std::string path = flow_file_path();
+	FILE *f = fopen(path.c_str(), "rb");
+	if (!f)
+		return "{\"items\":[]}";
+	std::string out;
+	char buf[4096];
+	size_t n;
+	while ((n = fread(buf, 1, sizeof(buf), f)) > 0)
+		out.append(buf, n);
+	fclose(f);
+	if (out.empty())
+		return "{\"items\":[]}";
+	return out;
+}
+
+static bool write_flow_file(const std::string &data)
+{
+	if (data.size() > 256 * 1024)
+		return false;
+	std::string path = flow_file_path();
+	FILE *f = fopen(path.c_str(), "wb");
+	if (!f)
+		return false;
+	bool ok = fwrite(data.data(), 1, data.size(), f) == data.size();
+	fclose(f);
+	return ok;
+}
+
+/* 从头部里取 Content-Length（大小写都认） */
+static size_t header_content_length(const std::string &req)
+{
+	size_t pos = req.find("\r\nContent-Length:");
+	if (pos == std::string::npos)
+		pos = req.find("\r\ncontent-length:");
+	if (pos == std::string::npos)
+		return 0;
+	pos += 17;
+	while (pos < req.size() && (req[pos] == ' ' || req[pos] == '\t'))
+		pos++;
+	size_t end = pos;
+	while (end < req.size() && req[end] >= '0' && req[end] <= '9')
+		end++;
+	return end > pos ? (size_t)strtoul(req.substr(pos, end - pos).c_str(),
+					   nullptr, 10)
+			 : 0;
+}
+
 static void handle_client(SOCKET s)
 {
 	std::string req;
@@ -693,7 +896,26 @@ static void handle_client(SOCKET s)
 		return;
 	}
 	size_t sp2 = req.find(' ', sp1 + 1);
+	std::string method = req.substr(0, sp1);
 	std::string url = req.substr(sp1 + 1, sp2 - sp1 - 1);
+
+	/* POST 的话还要把 body 读全 */
+	std::string body;
+	if (method == "POST") {
+		size_t hdrEnd = req.find("\r\n\r\n");
+		if (hdrEnd != std::string::npos) {
+			body = req.substr(hdrEnd + 4);
+			size_t want = header_content_length(req);
+			if (want > 256 * 1024)
+				want = 256 * 1024;
+			while (body.size() < want) {
+				int n = recv(s, buf, sizeof(buf), 0);
+				if (n <= 0)
+					break;
+				body.append(buf, (size_t)n);
+			}
+		}
+	}
 
 	/* 拆分路径与查询串 */
 	std::string path = url, query;
@@ -743,6 +965,17 @@ static void handle_client(SOCKET s)
 		std::string j = ok ? "{\"ok\":true}" : "{\"ok\":false}";
 		send_response(s, "application/json; charset=utf-8", j.data(),
 			      j.size());
+	} else if (path == "/api/flow") {
+		if (method == "POST") {
+			bool ok = write_flow_file(body);
+			const char *j = ok ? "{\"ok\":true}" : "{\"ok\":false}";
+			send_response(s, "application/json; charset=utf-8", j,
+				      strlen(j));
+		} else {
+			std::string f = read_flow_file();
+			send_response(s, "application/json; charset=utf-8",
+				      f.data(), f.size());
+		}
 	} else if (path == "/api/thumb") {
 		std::string scene = param("scene");
 		thumb_req r;
