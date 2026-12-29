@@ -39,7 +39,7 @@
 static const char *beauty_get_name(void *type_data)
 {
 	UNUSED_PARAMETER(type_data);
-	return obs_module_text("FaceBeauty.Name");
+	return u8"人脸美颜（瘦脸）";
 }
 
 static const char *EFFECT_SRC = R"OBS(
@@ -419,28 +419,28 @@ static obs_properties_t *beauty_get_properties(void *data)
 	obs_properties_t *p = obs_properties_create();
 
 	obs_properties_add_float_slider(p, "slim",
-					obs_module_text("FaceBeauty.Slim"), 0.0,
+					u8"瘦脸强度", 0.0,
 					100.0, 1.0);
 	obs_properties_add_float_slider(p, "smooth",
-					obs_module_text("FaceBeauty.Smooth"),
+					u8"磨皮",
 					0.0, 100.0, 1.0);
 	obs_properties_add_float_slider(p, "white",
-					obs_module_text("FaceBeauty.White"), 0.0,
+					u8"美白", 0.0,
 					100.0, 1.0);
 	obs_properties_add_float_slider(p, "rosy",
-					obs_module_text("FaceBeauty.Rosy"), 0.0,
+					u8"红润", 0.0,
 					100.0, 1.0);
 
 	obs_properties_add_int(p, "interval",
-			       obs_module_text("FaceBeauty.Interval"), 1, 15, 1);
+			       u8"人脸检测间隔（帧）", 1, 15, 1);
 	obs_properties_add_float_slider(p, "follow",
-					obs_module_text("FaceBeauty.Follow"), 5.0,
+					u8"跟随速度", 5.0,
 					100.0, 1.0);
 	obs_properties_add_bool(p, "show_box",
-				obs_module_text("FaceBeauty.ShowBox"));
+				u8"显示检测框（调试）");
 
 	obs_properties_add_text(p, "hint",
-				obs_module_text("FaceBeauty.Hint"),
+				u8"瘦脸靠自动检测人脸，检测不到时只做磨皮/美白。",
 				OBS_TEXT_INFO);
 	return p;
 }
