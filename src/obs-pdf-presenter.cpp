@@ -30,6 +30,7 @@
 #include <QSlider>
 #include <QLabel>
 #include <QTimer>
+#include <QPointer>
 #include <QString>
 #include <QPoint>
 #endif
@@ -218,8 +219,19 @@ struct pdf_source {
 };
 
 #ifdef PDF_USE_QT
-/* 当前用于在原生控制条上显示页码的源（最近载入文档的那个） */
+/* 供原生控制条上显示页码用（只存数值，避免持有源指针造成野指针） */
 static struct pdf_source *g_overlay_src = nullptr;
+static volatile int g_overlay_cur = 0;
+static volatile int g_overlay_total = 0;
+
+/* 每次翻页/载入后调用，刷新页码数值 */
+static inline void overlay_note_pages(struct pdf_source *s)
+{
+	if (!s)
+		return;
+	g_overlay_cur = s->curPage;
+	g_overlay_total = s->pageCount;
+}
 #endif
 
 static const char *get_name(void *unused)
@@ -334,6 +346,7 @@ static void load_document(struct pdf_source *s)
 	/* 载入成功后自动弹出页数/翻页控制窗（用户可自行关闭） */
 #ifdef PDF_USE_QT
 	g_overlay_src = s;
+	overlay_note_pages(s);
 #else
 	if (s->pageCount > 0 && !s->cw)
 		open_ctrl_window(s);
@@ -356,6 +369,10 @@ static void advance(struct pdf_source *s, int delta)
 static void video_tick(void *data, float seconds)
 {
 	struct pdf_source *s = (struct pdf_source *)data;
+#ifdef PDF_USE_QT
+	if (g_overlay_src == s)
+		overlay_note_pages(s);
+#endif
 	if (!s->autoplay || s->pageCount <= 0)
 		return;
 	s->acc += seconds;
@@ -912,9 +929,11 @@ static void get_defaults(obs_data_t *settings)
  * 横向 QSlider，用尺寸相同的 QLabel 盖上去显示「第 X 页 / 共 Y 页」。
  * 没选中演示文稿源时控制条本身是隐藏的，标签也一起隐藏。 */
 #ifdef PDF_USE_QT
-static QLabel *g_page_label = nullptr;
-static QTimer *g_page_timer = nullptr;
+static QPointer<QWidget> g_mw;      /* 主窗口（销毁后自动置空） */
+static QPointer<QLabel> g_page_label;
+static QPointer<QTimer> g_page_timer;
 static bool g_overlay_logged = false;
+static bool g_overlay_stopped = false;
 
 /* 形如 00:00:00 / -00:00:00 的文本 */
 static bool looks_like_time(const QString &t)
@@ -970,42 +989,41 @@ static QSlider *find_media_slider(QWidget *mw)
 
 static void update_page_overlay()
 {
-	if (!g_page_timer)
-		start_page_overlay();
-	void *mwin = obs_frontend_get_main_window();
-	if (!mwin)
+	if (g_overlay_stopped)
 		return;
-	QWidget *mw = (QWidget *)mwin;
+	if (g_page_timer.isNull())
+		start_page_overlay();
+	if (g_mw.isNull()) /* 主窗口已销毁：绝不访问 */
+		return;
+	QWidget *mw = g_mw.data();
 
 	QSlider *sl = find_media_slider(mw);
-
 	if (!sl) {
-		if (g_page_label)
+		if (!g_page_label.isNull())
 			g_page_label->hide();
 		return;
 	}
 
-	if (!g_page_label) {
-		g_page_label = new QLabel(sl);
+	/* 标签挂在主窗口上，不跟着滑杆一起被销毁 */
+	if (g_page_label.isNull()) {
+		g_page_label = new QLabel(mw);
 		g_page_label->setAlignment(Qt::AlignCenter);
 		g_page_label->setStyleSheet(
 			"background:#232323;color:#eaeaea;"
 			"font-family:'Microsoft YaHei UI';"
 			"font-size:11px;font-weight:600;");
-	} else if (g_page_label->parentWidget() != sl) {
-		g_page_label->setParent(sl);
 	}
-	g_page_label->setGeometry(0, 0, sl->width(), sl->height());
+	QLabel *lbl = g_page_label.data();
+	QRect g = sl->geometry();
+	g.moveTopLeft(sl->mapTo(mw, QPoint(0, 0)));
+	lbl->setGeometry(g);
 
-	if (g_overlay_src && g_overlay_src->pageCount > 0) {
-		const int cur = g_overlay_src->curPage > 0
-					? g_overlay_src->curPage
-					: 1;
-		g_page_label->setText(
-			QStringLiteral("第%1页/共%2页").arg(cur).arg(
-				g_overlay_src->pageCount));
-		g_page_label->show();
-		g_page_label->raise();
+	if (g_overlay_total > 0) {
+		const int cur = g_overlay_cur > 0 ? g_overlay_cur : 1;
+		lbl->setText(QStringLiteral("第%1页/共%2页").arg(cur).arg(
+			(int)g_overlay_total));
+		lbl->show();
+		lbl->raise();
 		if (!g_overlay_logged) {
 			g_overlay_logged = true;
 			blog(LOG_INFO,
@@ -1013,22 +1031,41 @@ static void update_page_overlay()
 			     sl->width(), sl->height());
 		}
 	} else {
-		g_page_label->hide();
+		lbl->hide();
 	}
 }
 
 static void start_page_overlay()
 {
-	if (g_page_timer)
+	if (g_overlay_stopped || !g_page_timer.isNull())
 		return;
 	void *mwin = obs_frontend_get_main_window();
 	if (!mwin)
 		return;
-	g_page_timer = new QTimer((QObject *)mwin);
-	QObject::connect(g_page_timer, &QTimer::timeout,
+	g_mw = (QWidget *)mwin;
+	g_page_timer = new QTimer(g_mw.data());
+	QObject::connect(g_page_timer.data(), &QTimer::timeout,
 			 []() { update_page_overlay(); });
 	g_page_timer->start(400);
-	QTimer::singleShot(600, []() { update_page_overlay(); });
+	update_page_overlay();
+}
+
+/* OBS 退出时立刻收摊，避免在窗口析构过程中再去 reparent/绘制 */
+static void stop_page_overlay()
+{
+	g_overlay_stopped = true;
+	if (!g_page_timer.isNull()) {
+		g_page_timer->stop();
+		QObject::disconnect(g_page_timer.data(), nullptr, nullptr,
+				    nullptr);
+		delete g_page_timer.data();
+		g_page_timer = nullptr;
+	}
+	if (!g_page_label.isNull()) {
+		delete g_page_label.data();
+		g_page_label = nullptr;
+	}
+	g_overlay_logged = false;
 }
 
 static void frontend_event_cb(enum obs_frontend_event event, void *ptr)
@@ -1036,6 +1073,8 @@ static void frontend_event_cb(enum obs_frontend_event event, void *ptr)
 	UNUSED_PARAMETER(ptr);
 	if (event == OBS_FRONTEND_EVENT_FINISHED_LOADING)
 		start_page_overlay();
+	else if (event == OBS_FRONTEND_EVENT_EXIT)
+		stop_page_overlay();
 }
 #endif
 
@@ -1067,6 +1106,13 @@ static void destroy(void *data)
 	struct pdf_source *s = (struct pdf_source *)data;
 	if (!s)
 		return;
+#ifdef PDF_USE_QT
+	if (g_overlay_src == s) {
+		g_overlay_src = nullptr;
+		g_overlay_cur = 0;
+		g_overlay_total = 0;
+	}
+#endif
 	if (s->cw)
 		close_ctrl_window(s);
 	if (s->doc)
@@ -1140,6 +1186,7 @@ void obs_module_unload(void)
 {
 #ifdef PDF_USE_QT
 	obs_frontend_remove_event_callback(frontend_event_cb, nullptr);
+	stop_page_overlay();
 #endif
 	multiview_module_unload();
 	if (registered && pdfium_ok())
