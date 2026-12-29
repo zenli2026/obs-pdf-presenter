@@ -1077,15 +1077,6 @@ static void stop_page_overlay()
 	}
 	g_overlay_logged = false;
 }
-
-static void frontend_event_cb(enum obs_frontend_event event, void *ptr)
-{
-	UNUSED_PARAMETER(ptr);
-	if (event == OBS_FRONTEND_EVENT_FINISHED_LOADING)
-		start_page_overlay();
-	else if (event == OBS_FRONTEND_EVENT_EXIT)
-		stop_page_overlay();
-}
 #endif
 
 /* ============ 切换场景自动回到第 1 页 ============
