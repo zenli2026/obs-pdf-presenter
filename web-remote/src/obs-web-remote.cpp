@@ -64,8 +64,7 @@ static void run_ui(std::function<void()> fn)
 {
 	task_ctx c;
 	c.fn = std::move(fn);
-	if (!obs_queue_task(OBS_TASK_UI, exec_task, &c, true))
-		c.fn();
+	obs_queue_task(OBS_TASK_UI, exec_task, &c, true);
 }
 
 /* 把一段逻辑丢到 graphics 线程并等待完成 */
@@ -73,8 +72,7 @@ static void run_graphics(std::function<void()> fn)
 {
 	task_ctx c;
 	c.fn = std::move(fn);
-	if (!obs_queue_task(OBS_TASK_GRAPHICS, exec_task, &c, true))
-		return;
+	obs_queue_task(OBS_TASK_GRAPHICS, exec_task, &c, true);
 }
 
 /* ============================ 小工具 ============================ */
@@ -325,7 +323,7 @@ static void capture_thumb_task(void *param)
 	}
 
 	gs_texture_t *thumb = nullptr;
-	gs_stagesurface_t *stage = nullptr;
+	gs_stagesurf_t *stage = nullptr;
 	if (full) {
 		thumb = gs_texture_create(THUMB_W, THUMB_H, GS_RGBA, 1,
 					  nullptr, GS_RENDER_TARGET);
