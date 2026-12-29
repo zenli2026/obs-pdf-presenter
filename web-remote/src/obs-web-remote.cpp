@@ -17,6 +17,8 @@
 #include <obs.h>
 #include <obs-frontend-api.h>
 #include <graphics/graphics.h>
+#include <graphics/vec4.h>
+#include <graphics/matrix4.h>
 
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -328,6 +330,12 @@ static void capture_thumb_task(void *param)
 	gs_texrender_t *tr = gs_texrender_create(GS_RGBA, GS_ZS_NONE);
 	gs_texture_t *full = nullptr;
 	if (tr && gs_texrender_begin(tr, sw, sh)) {
+		/* texrender_begin 只切渲染目标，不设投影矩阵；不设 ortho 场景会画到画布外 */
+		struct vec4 clear_color;
+		vec4_zero(&clear_color);
+		clear_color.w = 1.0f;
+		gs_clear(GS_CLEAR_COLOR, &clear_color, 0, 0);
+		gs_ortho(0.0f, (float)sw, 0.0f, (float)sh, -100.0f, 100.0f);
 		obs_view_render(view);
 		gs_texrender_end(tr);
 		full = gs_texrender_get_texture(tr);
