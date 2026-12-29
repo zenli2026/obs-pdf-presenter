@@ -470,23 +470,28 @@ struct hk_scan {
 	obs_hotkey_id next_id = OBS_INVALID_HOTKEY_ID;
 };
 
-static bool hk_scan_cb(void *data, obs_hotkey_t *hk)
+static bool hk_bind_cb(void *data, size_t idx, obs_hotkey_binding_t *b)
+{
+	UNUSED_PARAMETER(idx);
+	hk_scan *s = (hk_scan *)data;
+	obs_key_combination_t c = obs_hotkey_binding_get_key_combination(b);
+	if (c.key == OBS_KEY_LEFT)
+		s->n_left++;
+	else if (c.key == OBS_KEY_RIGHT)
+		s->n_right++;
+	return true;
+}
+
+static bool hk_scan_cb(void *data, obs_hotkey_id id, obs_hotkey_t *hk)
 {
 	hk_scan *s = (hk_scan *)data;
-	for (int i = 0; i < 2; i++) {
-		obs_key_combination_t c = obs_hotkey_get_pair(hk, i);
-		if (c.key == OBS_KEY_LEFT)
-			s->n_left++;
-		else if (c.key == OBS_KEY_RIGHT)
-			s->n_right++;
-	}
 	const char *nm = obs_hotkey_get_name(hk);
 	if (nm) {
 		std::string n = nm;
 		if (n.find(".next") != std::string::npos)
-			s->next_id = obs_hotkey_get_id(hk);
+			s->next_id = id;
 		else if (n.find(".prev") != std::string::npos)
-			s->prev_id = obs_hotkey_get_id(hk);
+			s->prev_id = id;
 	}
 	return true;
 }
@@ -499,6 +504,7 @@ static std::string send_arrow_action(int dir)
 	run_ui([&]() {
 		hk_scan sc;
 		obs_enum_hotkeys(hk_scan_cb, &sc);
+		obs_enum_hotkey_bindings(hk_bind_cb, &sc);
 		int bound = dir ? sc.n_right : sc.n_left;
 		if (bound > 0) {
 			obs_key_combination_t c;
@@ -512,10 +518,8 @@ static std::string send_arrow_action(int dir)
 		obs_hotkey_id id = dir ? sc.next_id : sc.prev_id;
 		if (id == OBS_INVALID_HOTKEY_ID)
 			return;
-		obs_hotkey_t *hk = obs_hotkey_get_by_id(id);
-		if (!hk)
-			return;
-		obs_hotkey_trigger_routes(hk);
+		obs_hotkey_trigger_routed_callback(id, true);
+		obs_hotkey_trigger_routed_callback(id, false);
 		how = "hotkey";
 	});
 	return how;
