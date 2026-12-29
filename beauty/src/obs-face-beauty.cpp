@@ -567,7 +567,15 @@ static void do_detect(struct beauty_filter *f, obs_source_t *target,
 		gs_matrix_push();
 		gs_matrix_identity();
 		gs_ortho(0.0f, (float)bw, 0.0f, (float)bh, -100.0f, 100.0f);
-		obs_source_video_render(target);
+		/* 直接渲染源本体：不能用 obs_source_video_render，
+		   否则会重入滤镜链导致读回全黑 */
+		obs_source_t *parent = obs_filter_get_parent(f->context);
+		const uint32_t pflags = parent ? obs_source_get_output_flags(parent) : 0;
+		if (target == parent &&
+		    (pflags & (OBS_SOURCE_CUSTOM_DRAW | OBS_SOURCE_ASYNC)) == 0)
+			obs_source_default_render(target);
+		else
+			obs_source_video_render(target);
 		gs_matrix_pop();
 		gs_texrender_end(f->small_tr);
 	}
