@@ -1,0 +1,64 @@
+name: build-face-beauty
+
+on:
+  push:
+    branches: [ main, master ]
+    paths:
+      - 'beauty/**'
+      - '.github/workflows/face-beauty.yml'
+  workflow_dispatch:
+
+jobs:
+  build-windows-x64:
+    runs-on: windows-2022
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 准备 7-Zip
+        run: |
+          choco install 7zip -y --no-progress
+          "C:\Program Files\7-Zip" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: 下载并解压 OpenCV 4.10.0
+        run: |
+          $dst = "$env:GITHUB_WORKSPACE\opencv"
+          New-Item -ItemType Directory -Path $dst -Force | Out-Null
+          Invoke-WebRequest -Uri "https://github.com/opencv/opencv/releases/download/4.10.0/opencv-4.10.0-windows.exe" -OutFile "$env:TEMP\opencv.exe"
+          7z x "$env:TEMP\opencv.exe" -o"$dst" -y | Out-Null
+          "OpenCV_DIR=$dst\build\x64\vc16\lib" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Test-Path "$dst\build\x64\vc16\lib\OpenCVConfig.cmake"
+          Test-Path "$dst\build\x64\vc16\bin\opencv_world4100.dll"
+
+      - name: 确认 YuNet 人脸模型
+        run: |
+          $m = "$env:GITHUB_WORKSPACE\beauty\data\face_detection_yunet_2023mar.onnx"
+          if ((Get-Item $m).Length -lt 10000) {
+            Invoke-WebRequest -Uri "https://media.githubusercontent.com/media/opencv/opencv_zoo/main/models/face_detection_yunet/face_detection_yunet_2023mar.onnx" -OutFile $m
+          }
+          (Get-Item $m).Length
+
+      - name: 编译 face-beauty
+        run: ./beauty/.github/scripts/Build-Windows.ps1 -Target x64 -Configuration RelWithDebInfo
+
+      - name: 校验插件包内容
+        run: |
+          Get-ChildItem beauty/release/RelWithDebInfo/obs-face-beauty -Recurse -File | ForEach-Object { $_.FullName }
+
+      - name: 补入 OpenCV 运行时
+        run: |
+          $bin = "beauty/release/RelWithDebInfo/obs-face-beauty/bin/64bit"
+          Copy-Item "$env:GITHUB_WORKSPACE\opencv\build\x64\vc16\bin\opencv_world4100.dll" $bin -Force
+          Get-ChildItem $bin | ForEach-Object { "$($_.Name) $($_.Length)" }
+
+      - name: 打包插件
+        run: ./beauty/.github/scripts/Package-Windows.ps1 -Target x64 -Configuration RelWithDebInfo
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: obs-face-beauty-windows-x64
+          path: beauty/release/obs-face-beauty-*-windows-x64.zip
+          if-no-files-found: error
