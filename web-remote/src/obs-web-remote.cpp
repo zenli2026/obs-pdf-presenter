@@ -374,7 +374,6 @@ static void capture_thumb_task(void *param)
 		} else {
 			blog(LOG_WARNING, "[web-remote] 缩略图：暂存表面创建失败");
 		}
-		}
 	}
 
 	if (stage)
