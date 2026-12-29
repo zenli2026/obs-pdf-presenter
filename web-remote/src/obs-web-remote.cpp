@@ -15,6 +15,7 @@
  */
 #include <obs-module.h>
 #include <obs.h>
+#include <obs-hotkey.h>
 #include <obs-frontend-api.h>
 #include <graphics/graphics.h>
 #include <graphics/vec4.h>
@@ -36,7 +37,7 @@
 #include <algorithm>
 
 #define PLUGIN_NAME "obs-web-remote"
-#define PLUGIN_VERSION "1.0.5"
+#define PLUGIN_VERSION "1.0.6"
 
 #define DEFAULT_PORT 8899
 #define THUMB_W 320
@@ -460,6 +461,66 @@ static std::vector<unsigned char> rgba_to_bmp(const std::vector<unsigned char> &
 	return bmp;
 }
 
+/* ============================ 按键注入 ============================ */
+
+struct hk_scan {
+	int n_left = 0;
+	int n_right = 0;
+	obs_hotkey_id prev_id = OBS_INVALID_HOTKEY_ID;
+	obs_hotkey_id next_id = OBS_INVALID_HOTKEY_ID;
+};
+
+static bool hk_scan_cb(void *data, obs_hotkey_t *hk)
+{
+	hk_scan *s = (hk_scan *)data;
+	for (int i = 0; i < 2; i++) {
+		obs_key_combination_t c = obs_hotkey_get_pair(hk, i);
+		if (c.key == OBS_KEY_LEFT)
+			s->n_left++;
+		else if (c.key == OBS_KEY_RIGHT)
+			s->n_right++;
+	}
+	const char *nm = obs_hotkey_get_name(hk);
+	if (nm) {
+		std::string n = nm;
+		if (n.find(".next") != std::string::npos)
+			s->next_id = obs_hotkey_get_id(hk);
+		else if (n.find(".prev") != std::string::npos)
+			s->prev_id = obs_hotkey_get_id(hk);
+	}
+	return true;
+}
+
+/* dir: 0=左 1=右。优先按真实按键注入（等同键盘方向键），
+ * 若没有任何热键绑定在方向键上，则回退到 prev/next 类热键。 */
+static std::string send_arrow_action(int dir)
+{
+	std::string how = "none";
+	run_ui([&]() {
+		hk_scan sc;
+		obs_enum_hotkeys(hk_scan_cb, &sc);
+		int bound = dir ? sc.n_right : sc.n_left;
+		if (bound > 0) {
+			obs_key_combination_t c;
+			memset(&c, 0, sizeof(c));
+			c.key = dir ? OBS_KEY_RIGHT : OBS_KEY_LEFT;
+			obs_hotkey_inject_event(c, true);
+			obs_hotkey_inject_event(c, false);
+			how = "arrow";
+			return;
+		}
+		obs_hotkey_id id = dir ? sc.next_id : sc.prev_id;
+		if (id == OBS_INVALID_HOTKEY_ID)
+			return;
+		obs_hotkey_t *hk = obs_hotkey_get_by_id(id);
+		if (!hk)
+			return;
+		obs_hotkey_trigger_routes(hk);
+		how = "hotkey";
+	});
+	return how;
+}
+
 /* ============================ HTTP 服务 ============================ */
 
 static std::string build_state_json()
@@ -504,7 +565,7 @@ static const char *PAGE_HTML =
 	"*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}"
 	"body{margin:0;background:#16181c;color:#e8eaed;font:15px/1.4 "
 	"\"Microsoft YaHei UI\",\"PingFang SC\",system-ui,sans-serif;"
-	"padding:12px 12px 28px;user-select:none}"
+	"padding:12px 12px 96px;user-select:none}"
 	"header{display:flex;align-items:center;gap:10px;margin-bottom:14px}"
 	"#cur{flex:1;font-size:14px;color:#9aa0a6}"
 	"#cur b{color:#ff6b6b;font-size:16px}"
@@ -589,8 +650,16 @@ static const char *PAGE_HTML =
 	"height:20px;border-radius:50%;background:#e8eaed;transition:.15s}"
 	".sw.on{background:#2e9e5b}.sw.on:after{left:23px}"
 	".empty{color:#7d838a;font-size:13px;padding:8px 2px}"
-	"footer{position:fixed;left:0;right:0;bottom:4px;text-align:center;"
-	"font-size:11px;color:#4a4f56;pointer-events:none}"
+	"#keybar{position:fixed;left:0;right:0;bottom:0;z-index:30;display:flex;"
+	"gap:10px;padding:10px 12px 12px;background:#121418;"
+	"border-top:1px solid #262a30}"
+	"#keybar button{flex:1;height:50px;border:0;border-radius:12px;"
+	"background:#212429;color:#e8eaed;font:inherit;font-size:17px;"
+	"font-weight:600;transition:.1s}"
+	"#keybar button:active,#keybar button.hit{background:#3a3f46;"
+	"transform:scale(.97)}"
+	"#keybar .lbl{font-size:11px;color:#6f757d;display:block;"
+	"font-weight:400;margin-top:1px}"
 	"</style></head><body>"
 	"<header><div id=\"cur\">当前输出：<b>--</b></div>"
 	"<label id=\"tgl\"><input type=\"checkbox\" id=\"thumb\">缩略图</label>"
@@ -613,7 +682,9 @@ static const char *PAGE_HTML =
 	"</div></div></div>"
 	"<div id=\"sheet\"><h3><b id=\"sheetTitle\">场景</b>"
 	"<span id=\"sheetClose\">关闭</span></h3><div id=\"rows\"></div></div>"
-	"<footer>obs-web-remote</footer><script>"
+	"<div id=\"keybar\"><button id=\"kL\">◀ 左<span class=\"lbl\">上一页</span>"
+	"</button><button id=\"kR\">右 ▶<span class=\"lbl\">下一页</span>"
+	"</button></div><script>"
 	"var state=null,openScene=null,showThumb=false,lastSig='',lastThumb=null;"
 	"function api(p){return fetch(p,{cache:'no-store'}).then(function(r){"
 	"if(!r.ok)throw 0;return r;})}"
@@ -705,6 +776,15 @@ static const char *PAGE_HTML =
 	"showThumb=true;document.getElementById('thumb').checked=true;"
 	"document.getElementById('rt').disabled=false;}"
 	"document.getElementById('rt').onclick=refreshThumbs;"
+	"function keyPress(key,btn){"
+	"if(btn){btn.classList.add('hit');"
+	"setTimeout(function(){btn.classList.remove('hit')},140);}"
+	"api('/api/key?k='+key).catch(function(){"
+	"if(btn)btn.classList.remove('hit');});}"
+	"document.getElementById('kL').onclick=function(){"
+	"keyPress('left',this);};"
+	"document.getElementById('kR').onclick=function(){"
+	"keyPress('right',this);};"
 	"var flow={items:[]},flowEditing=false,flowDraft=[],lastFlowSig='';"
 	"var flowActive=-1;"
 	"try{flowActive=parseInt(localStorage.getItem('obsFlowActive')||'-1',10);"
@@ -1088,6 +1168,18 @@ static void handle_client(SOCKET s)
 			send_response(s, "application/json; charset=utf-8",
 				      f.data(), f.size());
 		}
+	} else if (path == "/api/key") {
+		std::string k = param("k");
+		std::string how = "none";
+		if (k == "left" || k == "prev")
+			how = send_arrow_action(0);
+		else if (k == "right" || k == "next")
+			how = send_arrow_action(1);
+		std::string j = "{\"ok\":" +
+				std::string(how == "none" ? "false" : "true") +
+				",\"via\":\"" + how + "\"}";
+		send_response(s, "application/json; charset=utf-8", j.data(),
+			      j.size());
 	} else if (path == "/api/thumb") {
 		std::string scene = param("scene");
 		thumb_req r;
