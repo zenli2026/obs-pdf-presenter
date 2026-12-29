@@ -1,0 +1,34 @@
+name: build
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-windows-x64:
+    runs-on: windows-2022
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+
+      # 官方插件模板构建脚本：拉 obs-deps + obs-studio 31.1.1 源码编译 libobs，
+      # 再编译本插件，安装到 release/RelWithDebInfo/obs-web-remote/
+      - name: 编译插件 (obs-deps + obs-studio libobs)
+        run: ./.github/scripts/Build-Windows.ps1 -Target x64 -Configuration RelWithDebInfo
+
+      - name: 校验插件包内容
+        run: |
+          Get-ChildItem release/RelWithDebInfo/obs-web-remote -Recurse -File | ForEach-Object { $_.FullName }
+
+      - name: 打包插件
+        run: ./.github/scripts/Package-Windows.ps1 -Target x64 -Configuration RelWithDebInfo
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: obs-web-remote-windows-x64
+          path: release/obs-web-remote-1.0.0-windows-x64.zip
+          if-no-files-found: error
