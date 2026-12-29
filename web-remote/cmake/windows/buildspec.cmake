@@ -16,7 +16,12 @@ function(_check_dependencies_windows)
   set(qt6_destination "obs-deps-qt6-VERSION-ARCH")
   set(obs-studio_filename "VERSION.zip")
   set(obs-studio_destination "obs-studio-VERSION")
-  set(dependencies_list prebuilt qt6 obs-studio)
+  if(ENABLE_QT)
+    set(dependencies_list prebuilt qt6 obs-studio)
+  else()
+    # 本插件不依赖 Qt，跳过体积较大的 qt6 依赖包下载
+    set(dependencies_list prebuilt obs-studio)
+  endif()
 
   _check_dependencies()
 endfunction()
