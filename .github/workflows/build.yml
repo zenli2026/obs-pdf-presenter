@@ -47,5 +47,5 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: obs-pdf-presenter-windows-x64
-          path: release/obs-pdf-presenter-1.0.0-windows-x64.zip
+          path: release/obs-pdf-presenter-*-windows-x64.zip
           if-no-files-found: error
