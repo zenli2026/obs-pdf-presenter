@@ -28,9 +28,16 @@ jobs:
           New-Item -ItemType Directory -Path $dst -Force | Out-Null
           Invoke-WebRequest -Uri "https://github.com/opencv/opencv/releases/download/4.10.0/opencv-4.10.0-windows.exe" -OutFile "$env:TEMP\opencv.exe"
           7z x "$env:TEMP\opencv.exe" -o"$dst" -y | Out-Null
-          "OpenCV_DIR=$dst\build\x64\vc16\lib" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          Test-Path "$dst\build\x64\vc16\lib\OpenCVConfig.cmake"
-          Test-Path "$dst\build\x64\vc16\bin\opencv_world4100.dll"
+          $cfg = Get-ChildItem $dst -Recurse -Filter OpenCVConfig.cmake | Select-Object -First 1
+          if (-not $cfg) { throw "没找到 OpenCVConfig.cmake" }
+          $ocvDir = Split-Path $cfg.FullName -Parent
+          "OpenCV_DIR=$ocvDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          $dll = Get-ChildItem $dst -Recurse -Filter opencv_world4*.dll | Where-Object { $_.Name -notmatch 'd\.dll$' } | Select-Object -First 1
+          if (-not $dll) { throw "没找到 opencv_world dll" }
+          "$env:GITHUB_WORKSPACE\ocv_bin=$($dll.DirectoryName)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "OPENCV_BIN_DIR=$($dll.DirectoryName)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "OpenCV_DIR=$ocvDir"
+          "OPENCV_BIN_DIR=$($dll.DirectoryName)"
 
       - name: 确认 YuNet 人脸模型
         run: |
@@ -50,7 +57,8 @@ jobs:
       - name: 补入 OpenCV 运行时
         run: |
           $bin = "beauty/release/RelWithDebInfo/obs-face-beauty/bin/64bit"
-          Copy-Item "$env:GITHUB_WORKSPACE\opencv\build\x64\vc16\bin\opencv_world4100.dll" $bin -Force
+          $dll = Get-ChildItem "$env:OPENCV_BIN_DIR" -Filter opencv_world4*.dll | Where-Object { $_.Name -notmatch 'd\.dll$' } | Select-Object -First 1
+          Copy-Item $dll.FullName $bin -Force
           Get-ChildItem $bin | ForEach-Object { "$($_.Name) $($_.Length)" }
 
       - name: 打包插件
