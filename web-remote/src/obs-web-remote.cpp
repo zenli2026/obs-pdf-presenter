@@ -1,0 +1,825 @@
+/*
+ * obs-web-remote —— OBS 网页远程控制插件
+ *
+ * 在插件内起一个局域网 HTTP 服务，手机/平板/别的电脑打开浏览器即可：
+ *   · 切换场景（输出）
+ *   · 打开/关闭场景里每个源的显示
+ *   · 可选查看场景实时缩略图
+ *
+ * 设计要点：
+ *   · 没有任何第三方依赖（自写 Winsock HTTP 服务 + 内嵌单页）
+ *   · HTTP 线程不直接碰 OBS，所有 obs_* 调用都经 obs_queue_task 转 UI/GRAPHICS 线程
+ *   · 抓图复用粗粒度下采样 + stage surface 读回，输出 BMP（浏览器原生支持）
+ *
+ * 本项目按 GNU GPL v2 协议开源。
+ */
+#include <obs-module.h>
+#include <obs.h>
+#include <obs-frontend-api.h>
+#include <graphics/graphics.h>
+
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+#include <algorithm>
+
+#define PLUGIN_NAME "obs-web-remote"
+#define PLUGIN_VERSION "1.0.0"
+
+#define DEFAULT_PORT 8899
+#define THUMB_W 320
+#define THUMB_H 180
+
+OBS_DECLARE_MODULE()
+OBS_MODULE_USE_DEFAULT_LOCALE(PLUGIN_NAME, "zh-CN")
+
+/* ============================ 线程桥接 ============================ */
+
+struct task_ctx {
+	std::function<void()> fn;
+	bool done = false;
+};
+
+static void exec_task(void *param)
+{
+	task_ctx *c = (task_ctx *)param;
+	if (c && c->fn)
+		c->fn();
+	if (c)
+		c->done = true;
+}
+
+/* 把一段逻辑丢到 UI 线程并等待完成（HTTP 线程调用） */
+static void run_ui(std::function<void()> fn)
+{
+	task_ctx c;
+	c.fn = std::move(fn);
+	if (!obs_queue_task(OBS_TASK_UI, exec_task, &c, true))
+		c.fn();
+}
+
+/* 把一段逻辑丢到 graphics 线程并等待完成 */
+static void run_graphics(std::function<void()> fn)
+{
+	task_ctx c;
+	c.fn = std::move(fn);
+	if (!obs_queue_task(OBS_TASK_GRAPHICS, exec_task, &c, true))
+		return;
+}
+
+/* ============================ 小工具 ============================ */
+
+static std::string json_escape(const std::string &in)
+{
+	std::string out;
+	out.reserve(in.size() + 8);
+	for (unsigned char c : in) {
+		switch (c) {
+		case '"':
+			out += "\\\"";
+			break;
+		case '\\':
+			out += "\\\\";
+			break;
+		case '\n':
+			out += "\\n";
+			break;
+		case '\r':
+			out += "\\r";
+			break;
+		case '\t':
+			out += "\\t";
+			break;
+		default:
+			if (c < 0x20) {
+				char b[8];
+				snprintf(b, sizeof(b), "\\u%04x", c);
+				out += b;
+			} else {
+				out += (char)c;
+			}
+		}
+	}
+	return out;
+}
+
+static int hex_val(char c)
+{
+	if (c >= '0' && c <= '9')
+		return c - '0';
+	if (c >= 'a' && c <= 'f')
+		return c - 'a' + 10;
+	if (c >= 'A' && c <= 'F')
+		return c - 'A' + 10;
+	return -1;
+}
+
+static std::string url_decode(const std::string &in)
+{
+	std::string out;
+	out.reserve(in.size());
+	for (size_t i = 0; i < in.size(); i++) {
+		if (in[i] == '+') {
+			out += ' ';
+		} else if (in[i] == '%' && i + 2 < in.size()) {
+			int h = hex_val(in[i + 1]);
+			int l = hex_val(in[i + 2]);
+			if (h >= 0 && l >= 0) {
+				out += (char)((h << 4) | l);
+				i += 2;
+			} else {
+				out += in[i];
+			}
+		} else {
+			out += in[i];
+		}
+	}
+	return out;
+}
+
+/* ============================ 场景/源查询 ============================ */
+
+struct src_entry {
+	std::string name;
+	bool visible = true;
+	int depth = 0;
+};
+
+struct scene_entry {
+	std::string name;
+	bool current = false;
+	std::vector<src_entry> sources;
+};
+
+static bool enum_items_cb(obs_scene_t *scene, obs_sceneitem_t *item,
+			  void *param)
+{
+	UNUSED_PARAMETER(scene);
+	std::vector<src_entry> *out = (std::vector<src_entry> *)param;
+	obs_source_t *src = obs_sceneitem_get_source(item);
+	if (!src)
+		return true;
+	src_entry e;
+	e.name = obs_source_get_name(src);
+	e.visible = obs_sceneitem_visible(item);
+	e.depth = 0;
+	out->push_back(e);
+
+	/* 群组往下钻一层，方便控制组内元素 */
+	obs_scene_t *inner = obs_scene_from_source(src);
+	if (inner) {
+		std::vector<src_entry> kids;
+		obs_scene_enum_items(inner, enum_items_cb, &kids);
+		for (auto &k : kids) {
+			k.depth = 1;
+			k.name = "└ " + k.name;
+			out->push_back(k);
+		}
+	}
+	return true;
+}
+
+static std::vector<scene_entry> collect_scenes(std::string &current)
+{
+	std::vector<scene_entry> scenes;
+	run_ui([&]() {
+		obs_source_t *cur = obs_frontend_get_current_scene();
+		if (cur) {
+			current = obs_source_get_name(cur);
+			obs_source_release(cur);
+		}
+		obs_frontend_source_list list = {};
+		obs_frontend_get_scenes(&list);
+		for (size_t i = 0; i < list.sources.num; i++) {
+			obs_source_t *sc = list.sources.array[i];
+			scene_entry e;
+			e.name = obs_source_get_name(sc);
+			e.current = (e.name == current);
+			obs_scene_t *os = obs_scene_from_source(sc);
+			if (os)
+				obs_scene_enum_items(os, enum_items_cb,
+						     &e.sources);
+			scenes.push_back(e);
+		}
+		obs_frontend_source_list_free(&list);
+	});
+	return scenes;
+}
+
+static bool switch_scene(const std::string &name)
+{
+	bool ok = false;
+	run_ui([&]() {
+		obs_source_t *sc = obs_get_source_by_name(name.c_str());
+		if (!sc)
+			return;
+		obs_source_t *cur = obs_frontend_get_current_scene();
+		if (cur && cur == sc) {
+			obs_source_release(cur);
+			obs_source_release(sc);
+			ok = true;
+			return;
+		}
+		obs_frontend_set_current_scene(sc);
+		obs_source_release(sc);
+		ok = true;
+	});
+	return ok;
+}
+
+/* 在场景（含一层群组）里找同名源并设置可见性 */
+struct vis_ctx {
+	const std::string *name;
+	bool visible;
+	bool found;
+};
+
+static bool vis_enum_cb(obs_scene_t *scene, obs_sceneitem_t *item, void *param)
+{
+	UNUSED_PARAMETER(scene);
+	vis_ctx *c = (vis_ctx *)param;
+	obs_source_t *src = obs_sceneitem_get_source(item);
+	obs_scene_t *inner = src ? obs_scene_from_source(src) : nullptr;
+	if (inner) {
+		obs_sceneitem_t *it =
+			obs_scene_find_source(inner, c->name->c_str());
+		if (it) {
+			obs_sceneitem_set_visible(it, c->visible);
+			c->found = true;
+			return false;
+		}
+	}
+	return true;
+}
+
+static bool set_visible_in_scene(obs_scene_t *scene, const std::string &name,
+				 bool visible)
+{
+	obs_sceneitem_t *item = obs_scene_find_source(scene, name.c_str());
+	if (item) {
+		obs_sceneitem_set_visible(item, visible);
+		return true;
+	}
+	vis_ctx ctx = {&name, visible, false};
+	obs_scene_enum_items(scene, vis_enum_cb, &ctx);
+	return ctx.found;
+}
+
+static bool set_source_visible(const std::string &scene,
+			       const std::string &source, bool visible)
+{
+	bool ok = false;
+	run_ui([&]() {
+		obs_source_t *sc = obs_get_source_by_name(scene.c_str());
+		if (!sc)
+			return;
+		obs_scene_t *os = obs_scene_from_source(sc);
+		if (os)
+			ok = set_visible_in_scene(os, source, visible);
+		obs_source_release(sc);
+	});
+	return ok;
+}
+
+/* ============================ 缩略图抓取 ============================ */
+
+struct thumb_req {
+	std::string scene;
+	std::vector<unsigned char> rgba;
+	bool ok = false;
+};
+
+static void capture_thumb_task(void *param)
+{
+	thumb_req *r = (thumb_req *)param;
+	obs_source_t *sc = obs_get_source_by_name(r->scene.c_str());
+	if (!sc)
+		return;
+
+	uint32_t sw = obs_source_get_width(sc);
+	uint32_t sh = obs_source_get_height(sc);
+	if (sw == 0 || sh == 0) {
+		sw = 1920;
+		sh = 1080;
+	}
+
+	obs_view_t *view = obs_view_create();
+	obs_view_set_source(view, 0, sc);
+
+	gs_texrender_t *tr = gs_texrender_create(GS_RGBA, GS_ZS_NONE);
+	gs_texture_t *full = nullptr;
+	if (tr && gs_texrender_begin(tr, sw, sh)) {
+		obs_view_render(view);
+		gs_texrender_end(tr);
+		full = gs_texrender_get_texture(tr);
+	}
+
+	gs_texture_t *thumb = nullptr;
+	gs_stagesurface_t *stage = nullptr;
+	if (full) {
+		thumb = gs_texture_create(THUMB_W, THUMB_H, GS_RGBA, 1,
+					  nullptr, GS_RENDER_TARGET);
+	}
+	if (thumb) {
+		gs_set_render_target(thumb, nullptr);
+		gs_viewport_push();
+		gs_set_viewport(0, 0, THUMB_W, THUMB_H);
+		gs_ortho(0.0f, (float)THUMB_W, 0.0f, (float)THUMB_H, -100.0f,
+			 100.0f);
+		gs_effect_t *eff = obs_get_base_effect(OBS_EFFECT_DEFAULT);
+		gs_technique_t *tech = gs_effect_get_technique(eff, "Draw");
+		gs_effect_set_texture(gs_effect_get_param_by_name(eff, "image"),
+				      full);
+		gs_technique_begin(tech);
+		gs_technique_begin_pass(tech, 0);
+		gs_draw_sprite(full, 0, THUMB_W, THUMB_H);
+		gs_technique_end_pass(tech);
+		gs_technique_end(tech);
+		gs_viewport_pop();
+		gs_set_render_target(nullptr, nullptr);
+		gs_flush();
+
+		stage = gs_stagesurface_create(THUMB_W, THUMB_H, GS_RGBA);
+		if (stage) {
+			gs_stage_texture(stage, thumb);
+			unsigned char *ptr = nullptr;
+			uint32_t linesize = 0;
+			if (gs_stagesurface_map(stage, &ptr, &linesize)) {
+				r->rgba.resize((size_t)THUMB_W * THUMB_H * 4);
+				for (int y = 0; y < THUMB_H; y++) {
+					memcpy(&r->rgba[(size_t)y * THUMB_W * 4],
+					       ptr + (size_t)y * linesize,
+					       (size_t)THUMB_W * 4);
+				}
+				gs_stagesurface_unmap(stage);
+				r->ok = true;
+			}
+		}
+	}
+
+	if (stage)
+		gs_stagesurface_destroy(stage);
+	if (thumb)
+		gs_texture_destroy(thumb);
+	if (tr)
+		gs_texrender_destroy(tr);
+	obs_view_destroy(view);
+	obs_source_release(sc);
+}
+
+static void put16(std::vector<unsigned char> &b, unsigned v)
+{
+	b.push_back((unsigned char)(v & 0xFF));
+	b.push_back((unsigned char)((v >> 8) & 0xFF));
+}
+
+static void put32(std::vector<unsigned char> &b, unsigned v)
+{
+	b.push_back((unsigned char)(v & 0xFF));
+	b.push_back((unsigned char)((v >> 8) & 0xFF));
+	b.push_back((unsigned char)((v >> 16) & 0xFF));
+	b.push_back((unsigned char)((v >> 24) & 0xFF));
+}
+
+/* RGBA（自上而下）→ 24 位 BMP（自下而上） */
+static std::vector<unsigned char> rgba_to_bmp(const std::vector<unsigned char> &rgba,
+					      int w, int h)
+{
+	const int rowRaw = w * 3;
+	const int padding = (4 - (rowRaw % 4)) % 4;
+	const int rowSize = rowRaw + padding;
+	const unsigned dataSize = (unsigned)(rowSize * h);
+
+	std::vector<unsigned char> bmp;
+	bmp.reserve(54 + dataSize + 8);
+
+	bmp.push_back('B');
+	bmp.push_back('M');
+	put32(bmp, 54 + dataSize);
+	put16(bmp, 0);
+	put16(bmp, 0);
+	put32(bmp, 54);
+
+	put32(bmp, 40);
+	put32(bmp, (unsigned)w);
+	put32(bmp, (unsigned)h);
+	put16(bmp, 1);
+	put16(bmp, 24);
+	put32(bmp, 0);
+	put32(bmp, dataSize);
+	put32(bmp, 2835);
+	put32(bmp, 2835);
+	put32(bmp, 0);
+	put32(bmp, 0);
+
+	for (int y = h - 1; y >= 0; y--) {
+		const unsigned char *row = &rgba[(size_t)y * w * 4];
+		for (int x = 0; x < w; x++) {
+			bmp.push_back(row[x * 4 + 2]); /* B */
+			bmp.push_back(row[x * 4 + 1]); /* G */
+			bmp.push_back(row[x * 4 + 0]); /* R */
+		}
+		for (int p = 0; p < padding; p++)
+			bmp.push_back(0);
+	}
+	return bmp;
+}
+
+/* ============================ HTTP 服务 ============================ */
+
+static std::string build_state_json()
+{
+	std::string current;
+	std::vector<scene_entry> scenes = collect_scenes(current);
+
+	std::string out;
+	out.reserve(2048);
+	out += "{\"current\":\"";
+	out += json_escape(current);
+	out += "\",\"scenes\":[";
+	for (size_t i = 0; i < scenes.size(); i++) {
+		if (i)
+			out += ",";
+		out += "{\"name\":\"";
+		out += json_escape(scenes[i].name);
+		out += "\",\"current\":";
+		out += scenes[i].current ? "true" : "false";
+		out += ",\"sources\":[";
+		for (size_t j = 0; j < scenes[i].sources.size(); j++) {
+			if (j)
+				out += ",";
+			out += "{\"name\":\"";
+			out += json_escape(scenes[i].sources[j].name);
+			out += "\",\"visible\":";
+			out += scenes[i].sources[j].visible ? "true" : "false";
+			out += "}";
+		}
+		out += "]}";
+	}
+	out += "]}";
+	return out;
+}
+
+static const char *PAGE_HTML =
+	"<!doctype html><html lang=\"zh-CN\"><head>"
+	"<meta charset=\"utf-8\">"
+	"<meta name=\"viewport\" content=\"width=device-width,initial-scale=1,"
+	"maximum-scale=1,user-scalable=no,viewport-fit=cover\">"
+	"<title>OBS 远程控制</title><style>"
+	"*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}"
+	"body{margin:0;background:#16181c;color:#e8eaed;font:15px/1.4 "
+	"\"Microsoft YaHei UI\",\"PingFang SC\",system-ui,sans-serif;"
+	"padding:12px 12px 28px;user-select:none}"
+	"header{display:flex;align-items:center;gap:10px;margin-bottom:14px}"
+	"#cur{flex:1;font-size:14px;color:#9aa0a6}"
+	"#cur b{color:#ff6b6b;font-size:16px}"
+	"#tgl{display:flex;align-items:center;gap:6px;font-size:13px;"
+	"color:#9aa0a6;background:#212429;border-radius:20px;padding:6px 12px}"
+	"#grid{display:grid;gap:10px;grid-template-columns:repeat(2,1fr)}"
+	"@media(min-width:720px){#grid{grid-template-columns:repeat(4,1fr)}}"
+	"@media(min-width:1100px){#grid{grid-template-columns:repeat(6,1fr)}}"
+	".card{position:relative;background:#212429;border-radius:12px;"
+	"border-left:4px solid transparent;padding:10px;min-height:74px;"
+	"display:flex;flex-direction:column;justify-content:center;"
+	"transition:.12s;overflow:hidden}"
+	".card:active{transform:scale(.97)}"
+	".card.on{border-left-color:#ff4d4d;background:#2b2528}"
+	".card .nm{font-weight:600;font-size:15px;word-break:break-all}"
+	".card .tag{font-size:11px;color:#ff6b6b;margin-top:3px}"
+	".card .gear{position:absolute;right:6px;bottom:4px;font-size:13px;"
+	"color:#8b9096;padding:6px}"
+	".card img{width:100%;border-radius:6px;margin-bottom:6px;display:block;"
+	"background:#000}"
+	"#sheet{position:fixed;left:0;right:0;bottom:0;max-height:76vh;"
+	"overflow:auto;background:#1c1f24;border-radius:16px 16px 0 0;"
+	"padding:14px 14px 24px;transform:translateY(105%);transition:.22s;"
+	"box-shadow:0 -8px 30px rgba(0,0,0,.6)}"
+	"#sheet.open{transform:translateY(0)}"
+	"#sheet h3{margin:0 0 10px;font-size:15px;display:flex;"
+	"align-items:center;justify-content:space-between}"
+	"#sheet h3 span{color:#8b9096;font-weight:400;font-size:13px}"
+	".row{display:flex;align-items:center;gap:10px;padding:11px 4px;"
+	"border-bottom:1px solid #262a30}"
+	".row .n{flex:1;font-size:14px;word-break:break-all}"
+	".row .n.dim{color:#7d838a}"
+	".sw{width:46px;height:26px;border-radius:14px;background:#3a3f46;"
+	"position:relative;flex:none;transition:.15s}"
+	".sw:after{content:'';position:absolute;top:3px;left:3px;width:20px;"
+	"height:20px;border-radius:50%;background:#e8eaed;transition:.15s}"
+	".sw.on{background:#2e9e5b}.sw.on:after{left:23px}"
+	".empty{color:#7d838a;font-size:13px;padding:8px 2px}"
+	"footer{position:fixed;left:0;right:0;bottom:4px;text-align:center;"
+	"font-size:11px;color:#4a4f56;pointer-events:none}"
+	"</style></head><body>"
+	"<header><div id=\"cur\">当前输出：<b>--</b></div>"
+	"<label id=\"tgl\"><input type=\"checkbox\" id=\"thumb\">缩略图</label>"
+	"</header><div id=\"grid\"></div>"
+	"<div id=\"sheet\"><h3><b id=\"sheetTitle\">场景</b>"
+	"<span id=\"sheetClose\">关闭</span></h3><div id=\"rows\"></div></div>"
+	"<footer>obs-web-remote</footer><script>"
+	"var state=null,openScene=null,showThumb=false;"
+	"function api(p){return fetch(p,{cache:'no-store'}).then(function(r){"
+	"if(!r.ok)throw 0;return r;})}"
+	"function esc(s){return s.replace(/[&<>\\\"]/g,function(c){return"
+	"({'&':'&amp;','<':'&lt;','>':'&gt;','\\\"':'&quot;'})[c]})}"
+	"function render(){"
+	"var g=document.getElementById('grid');var q=document.getElementById('cur');"
+	"if(!state)return;"
+	"q.innerHTML='当前输出：<b>'+esc(state.current||'--')+'</b>';"
+	"var h='';"
+	"state.scenes.forEach(function(s,i){"
+	"h+='<div class=\"card'+(s.current?' on':'')+'\" data-i=\"'+i+'\">';"
+	"if(showThumb)h+='<img src=\"/api/thumb?scene='+encodeURIComponent(s.name)"
+	"+'&t='+Date.now()+'\" loading=\"lazy\">';"
+	"h+='<div class=\"nm\">'+esc(s.name)+'</div>';"
+	"if(s.current)h+='<div class=\"tag\">● 输出中</div>';"
+	"h+='<div class=\"gear\" data-gear=\"'+i+'\">≡</div></div>';"
+	"});"
+	"g.innerHTML=h;"
+	"} "
+	"document.getElementById('grid').addEventListener('click',function(e){"
+	"var gear=e.target.closest('[data-gear]');"
+	"if(gear){openSources(+gear.getAttribute('data-gear'));return;}"
+	"var card=e.target.closest('.card');if(!card)return;"
+	"var s=state.scenes[+card.getAttribute('data-i')];"
+	"api('/api/scene?name='+encodeURIComponent(s.name)).then(function(){"
+	"state.scenes.forEach(function(x){x.current=(x.name===s.name)});"
+	"state.current=s.name;render();})});"
+	"function openSources(i){"
+	"var s=state.scenes[i];openScene=i;"
+	"document.getElementById('sheetTitle').textContent=s.name;"
+	"var rows=document.getElementById('rows');"
+	"if(!s.sources.length){rows.innerHTML='<div class=\"empty\">该场景下没有可控制的源</div>';}"
+	"else{var h='';s.sources.forEach(function(src,j){"
+	"h+='<div class=\"row\"><div class=\"n'+(src.visible?'':' dim')+'\">'"
+	"+esc(src.name)+'</div><div class=\"sw'+(src.visible?' on':'')+'\" "
+	"data-j=\"'+j+'\"></div></div>';});rows.innerHTML=h;}"
+	"document.getElementById('sheet').classList.add('open');"
+	"}"
+	"document.getElementById('rows').addEventListener('click',function(e){"
+	"var sw=e.target.closest('.sw');if(!sw)return;"
+	"var s=state.scenes[openScene];var src=s.sources[+sw.getAttribute('data-j')];"
+	"var v=!src.visible;"
+	"api('/api/visible?scene='+encodeURIComponent(s.name)+'&source='+"
+	"encodeURIComponent(src.name)+'&visible='+(v?1:0)).then(function(){"
+	"src.visible=v;openSources(openScene);});});"
+	"document.getElementById('sheetClose').onclick=function(){"
+	"document.getElementById('sheet').classList.remove('open');};"
+	"document.getElementById('thumb').onchange=function(e){"
+	"showThumb=e.target.checked;render();};"
+	"function tick(){api('/api/state').then(function(r){return r.json()})"
+	".then(function(j){state=j;render();}).catch(function(){})}"
+	"tick();setInterval(tick,1500);"
+	"</script></body></html>";
+
+static void send_all(SOCKET s, const void *data, size_t len)
+{
+	const char *p = (const char *)data;
+	while (len > 0) {
+		int n = send(s, p, (int)len, 0);
+		if (n <= 0)
+			return;
+		p += n;
+		len -= (size_t)n;
+	}
+}
+
+static void send_response(SOCKET s, const char *type,
+			  const void *body, size_t len, int code = 200)
+{
+	char head[512];
+	const char *codetxt = code == 200 ? "200 OK" : "404 Not Found";
+	int n = snprintf(head, sizeof(head),
+			 "HTTP/1.1 %s\r\nContent-Type: %s\r\n"
+			 "Content-Length: %zu\r\nCache-Control: no-store\r\n"
+			 "Access-Control-Allow-Origin: *\r\n"
+			 "Connection: close\r\n\r\n",
+			 codetxt, type, len);
+	send_all(s, head, (size_t)n);
+	if (len)
+		send_all(s, body, len);
+}
+
+static void handle_client(SOCKET s)
+{
+	std::string req;
+	char buf[4096];
+	while (req.find("\r\n\r\n") == std::string::npos) {
+		int n = recv(s, buf, sizeof(buf), 0);
+		if (n <= 0)
+			break;
+		req.append(buf, (size_t)n);
+		if (req.size() > 65536)
+			break;
+	}
+
+	size_t sp1 = req.find(' ');
+	if (sp1 == std::string::npos) {
+		send_response(s, "text/plain", "bad request", 11, 404);
+		return;
+	}
+	size_t sp2 = req.find(' ', sp1 + 1);
+	std::string url = req.substr(sp1 + 1, sp2 - sp1 - 1);
+
+	/* 拆分路径与查询串 */
+	std::string path = url, query;
+	size_t qm = url.find('?');
+	if (qm != std::string::npos) {
+		path = url.substr(0, qm);
+		query = url.substr(qm + 1);
+	}
+
+	auto param = [&](const char *key) -> std::string {
+		std::string k = std::string(key) + "=";
+		size_t pos = 0;
+		while (pos < query.size()) {
+			size_t amp = query.find('&', pos);
+			std::string kv = query.substr(
+				pos, amp == std::string::npos
+					     ? std::string::npos
+					     : amp - pos);
+			if (kv.compare(0, k.size(), k) == 0)
+				return url_decode(kv.substr(k.size()));
+			if (amp == std::string::npos)
+				break;
+			pos = amp + 1;
+		}
+		return std::string();
+	};
+
+	if (path == "/" || path == "/index.html") {
+		send_response(s, "text/html; charset=utf-8", PAGE_HTML,
+			      strlen(PAGE_HTML));
+	} else if (path == "/api/state") {
+		std::string j = build_state_json();
+		send_response(s, "application/json; charset=utf-8", j.data(),
+			      j.size());
+	} else if (path == "/api/scene") {
+		std::string name = param("name");
+		bool ok = !name.empty() && switch_scene(name);
+		std::string j = ok ? "{\"ok\":true}" : "{\"ok\":false}";
+		send_response(s, "application/json; charset=utf-8", j.data(),
+			      j.size());
+	} else if (path == "/api/visible") {
+		std::string scene = param("scene");
+		std::string source = param("source");
+		bool vis = param("visible") == "1";
+		bool ok = !scene.empty() && !source.empty() &&
+			  set_source_visible(scene, source, vis);
+		std::string j = ok ? "{\"ok\":true}" : "{\"ok\":false}";
+		send_response(s, "application/json; charset=utf-8", j.data(),
+			      j.size());
+	} else if (path == "/api/thumb") {
+		std::string scene = param("scene");
+		thumb_req r;
+		r.scene = scene;
+		if (!scene.empty())
+			run_graphics([&]() { capture_thumb_task(&r); });
+		if (r.ok) {
+			std::vector<unsigned char> bmp =
+				rgba_to_bmp(r.rgba, THUMB_W, THUMB_H);
+			send_response(s, "image/bmp", bmp.data(), bmp.size());
+		} else {
+			send_response(s, "text/plain", "no thumb", 8, 404);
+		}
+	} else {
+		send_response(s, "text/plain", "not found", 9, 404);
+	}
+}
+
+static std::atomic<bool> g_running{false};
+static SOCKET g_listen = INVALID_SOCKET;
+static std::thread g_server_thread;
+static int g_port = DEFAULT_PORT;
+
+static void server_loop()
+{
+	while (g_running) {
+		fd_set rd;
+		FD_ZERO(&rd);
+		FD_SET(g_listen, &rd);
+		timeval tv = {0, 300000};
+		int sel = select(0, &rd, nullptr, nullptr, &tv);
+		if (sel <= 0)
+			continue;
+		SOCKET c = accept(g_listen, nullptr, nullptr);
+		if (c == INVALID_SOCKET)
+			continue;
+		DWORD tmo = 8000;
+		setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, (const char *)&tmo,
+			   sizeof(tmo));
+		setsockopt(c, SOL_SOCKET, SO_SNDTIMEO, (const char *)&tmo,
+			   sizeof(tmo));
+		handle_client(c);
+		closesocket(c);
+	}
+}
+
+static void log_urls()
+{
+	char host[256];
+	if (gethostname(host, sizeof(host)) != 0)
+		return;
+	struct addrinfo hints = {};
+	hints.ai_family = AF_INET;
+	hints.ai_socktype = SOCK_STREAM;
+	struct addrinfo *res = nullptr;
+	if (getaddrinfo(host, nullptr, &hints, &res) != 0)
+		return;
+	for (struct addrinfo *p = res; p; p = p->ai_next) {
+		char ip[64] = {};
+		struct sockaddr_in *sa = (struct sockaddr_in *)p->ai_addr;
+		if (inet_ntop(AF_INET, &sa->sin_addr, ip, sizeof(ip)) &&
+		    strcmp(ip, "127.0.0.1") != 0)
+			blog(LOG_INFO,
+			     "[web-remote] 手机浏览器打开：http://%s:%d/", ip,
+			     g_port);
+	}
+	freeaddrinfo(res);
+	blog(LOG_INFO, "[web-remote] 本机打开：http://127.0.0.1:%d/", g_port);
+}
+
+static bool start_server()
+{
+	WSADATA wsa = {};
+	if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+		blog(LOG_ERROR, "[web-remote] WSAStartup 失败");
+		return false;
+	}
+
+	const char *env = getenv("OBS_WEB_REMOTE_PORT");
+	if (env && atoi(env) > 0)
+		g_port = atoi(env);
+
+	g_listen = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+	if (g_listen == INVALID_SOCKET) {
+		blog(LOG_ERROR, "[web-remote] socket 创建失败");
+		return false;
+	}
+	BOOL reuse = TRUE;
+	setsockopt(g_listen, SOL_SOCKET, SO_REUSEADDR, (const char *)&reuse,
+		   sizeof(reuse));
+
+	sockaddr_in addr = {};
+	addr.sin_family = AF_INET;
+	addr.sin_port = htons((u_short)g_port);
+	addr.sin_addr.s_addr = htonl(INADDR_ANY);
+	if (bind(g_listen, (sockaddr *)&addr, sizeof(addr)) != 0) {
+		blog(LOG_ERROR, "[web-remote] 端口 %d 被占用，无法监听", g_port);
+		closesocket(g_listen);
+		g_listen = INVALID_SOCKET;
+		return false;
+	}
+	if (listen(g_listen, 16) != 0) {
+		closesocket(g_listen);
+		g_listen = INVALID_SOCKET;
+		return false;
+	}
+
+	g_running = true;
+	g_server_thread = std::thread(server_loop);
+	blog(LOG_INFO, "[web-remote] HTTP 服务已启动，端口 %d", g_port);
+	log_urls();
+	return true;
+}
+
+static void stop_server()
+{
+	if (!g_running)
+		return;
+	g_running = false;
+	if (g_server_thread.joinable())
+		g_server_thread.join();
+	if (g_listen != INVALID_SOCKET) {
+		closesocket(g_listen);
+		g_listen = INVALID_SOCKET;
+	}
+	WSACleanup();
+	blog(LOG_INFO, "[web-remote] HTTP 服务已停止");
+}
+
+/* ============================ 模块注册 ============================ */
+
+bool obs_module_load(void)
+{
+	start_server();
+	blog(LOG_INFO, "[web-remote] 网页远程控制插件已加载 (v%s)",
+	     PLUGIN_VERSION);
+	return true;
+}
+
+void obs_module_unload(void)
+{
+	stop_server();
+	blog(LOG_INFO, "[web-remote] 插件已卸载");
+}

@@ -1,0 +1,35 @@
+name: build-web-remote
+
+on:
+  push:
+    branches: [ main, master ]
+    paths:
+      - 'web-remote/**'
+      - '.github/workflows/web-remote.yml'
+  workflow_dispatch:
+
+jobs:
+  build-windows-x64:
+    runs-on: windows-2022
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 编译 web-remote (obs-deps + obs-studio libobs)
+        run: ./web-remote/.github/scripts/Build-Windows.ps1 -Target x64 -Configuration RelWithDebInfo
+
+      - name: 校验插件包内容
+        run: |
+          Get-ChildItem web-remote/release/RelWithDebInfo/obs-web-remote -Recurse -File | ForEach-Object { $_.FullName }
+
+      - name: 打包插件
+        run: ./web-remote/.github/scripts/Package-Windows.ps1 -Target x64 -Configuration RelWithDebInfo
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: obs-web-remote-windows-x64
+          path: web-remote/release/obs-web-remote-1.0.0-windows-x64.zip
+          if-no-files-found: error
