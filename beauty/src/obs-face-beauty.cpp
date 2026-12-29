@@ -25,14 +25,14 @@
 #include <cstdio>
 #include <string>
 
-#define PLUGIN_VERSION "1.0.1"
+#define PLUGIN_VERSION "1.0.2"
 
 /* 检测用小图尺寸 */
 #define DET_W 320
 #define DET_H 180
 /* 位移贴图尺寸 */
-#define DISP_W 64
-#define DISP_H 48
+#define DISP_W 192
+#define DISP_H 108
 /* 位移编码范围（uv 单位） */
 #define MAX_SHIFT 0.06f
 
@@ -189,8 +189,12 @@ struct beauty_filter {
 	bool showbox;
 
 	bool have_face;
-	float cx, cy, fw, fh; /* 归一化 */
+	float cx, cy, fw, fh; /* 每帧缓动后的框（归一化） */
+	float tcx, tcy, tfw, tfh; /* 检测输出的目标框 */
+	float face_w;      /* 生效权重 0~1，逐帧缓动 */
+	float target_w;    /* 目标权重 */
 	int64_t last_face_ns;
+	int64_t last_anim_ns;
 	int log_budget;
 };
 
@@ -205,39 +209,70 @@ static void disp_clear(struct beauty_filter *f)
 	}
 }
 
-/* 按当前人脸位置生成位移贴图：两颊向中轴收，下颌略上提 */
+/* 按当前人脸位置生成位移贴图：
+ *   - 横向：只收「颧骨以下」的两颊，越靠下颌收得越多，中线不动，
+ *     用平滑钟形衰减，避免出现硬折痕
+ *   - 纵向：下巴轻微上提，做出自然的 V 形
+ *   - 位移量以「脸的半宽/半高」为单位，因此跟脸的大小无关
+ */
 static void disp_build(struct beauty_filter *f)
 {
 	const float inv = 1.0f / (2.0f * MAX_SHIFT);
 
-	if (!f->have_face || f->slim <= 0.0001f) {
+	if (!f->have_face || f->slim <= 0.0001f || f->face_w <= 0.0001f) {
 		disp_clear(f);
 		return;
 	}
 
-	const float fx = f->cx, fy = f->cy, hw = f->fw * 0.5f, hh = f->fh * 0.5f;
+	const float fx = f->cx, fy = f->cy;
+	const float hw = f->fw * 0.5f, hh = f->fh * 0.5f;
+	const float weight = f->slim * f->face_w;
 
 	for (int y = 0; y < DISP_H; y++) {
 		float v = ((float)y + 0.5f) / (float)DISP_H;
+		float dy = (v - fy) / hh; /* -1=额头 0=脸中 1=下巴 */
+
+		/* 纵向权重：颧骨(dy=-0.10)以下才起作用，到下巴(dy≈1)最强，
+		   下巴以下快速淡出，保证没有硬边 */
+		float vy = (dy + 0.10f) / 1.05f;
+		float wv;
+		if (vy <= 0.0f || vy >= 1.9f) {
+			wv = 0.0f;
+		} else if (vy <= 1.0f) {
+			wv = vy * vy * (3.0f - 2.0f * vy); /* smoothstep */
+		} else {
+			float t = (vy - 1.0f) / 0.9f;
+			wv = (1.0f - t) * (1.0f - t);
+		}
+
 		for (int x = 0; x < DISP_W; x++) {
 			float u = ((float)x + 0.5f) / (float)DISP_W;
+			float dx = (u - fx) / hw; /* -1~1 是脸的宽度范围 */
 			float ox = 0.0f, oy = 0.0f;
 
-			for (int side = -1; side <= 1; side += 2) {
-				float px = fx + (float)side * 0.30f * f->fw;
-				float py = fy + 0.20f * f->fh;
+			if (wv > 0.0001f && dx > -2.2f && dx < 2.2f) {
+				/* 横向：中线附近权重低（不动），越靠颊边越大，
+				   外侧用平方衰减平滑收尾 */
+				float ax = dx < 0.0f ? -dx : dx;
+				float wx = 1.0f - ax * 0.5f; /* 到 2.0 处为 0 */
+				wx = wx > 0.0f ? wx * wx : 0.0f;
 
-				float nx = (u - px) / (0.34f * f->fw + 1e-5f);
-				float ny = (v - py) / (0.30f * f->fh + 1e-5f);
-				float d2 = nx * nx + ny * ny;
-				if (d2 > 4.0f)
-					continue;
+				float w = wv * wx * weight;
+				/* 采样位移取反 → 画面内容朝中轴内收；越靠颊边收得越多 */
+				ox = -dx * 1.7f * w * ax * hw;
+				if (ox > 0.040f)
+					ox = 0.040f;
+				if (ox < -0.040f)
+					ox = -0.040f;
 
-				float w = expf(-d2 * 2.1f);
-				/* 左颊(+x 方向为右)向右拉 = 脸更窄 */
-				ox += w * (float)side * 0.030f;
-				/* 下颌轻微上提，做出 V 脸 */
-				oy += w * 0.0045f;
+				/* 下巴上提：只在 dy>0 的下半张脸做 */
+				if (dy > 0.0f) {
+					float t = dy > 1.0f ? 1.0f : dy;
+					float t2 = t * t * (3.0f - 2.0f * t);
+					oy = 0.25f * w * t2 * t2 * hh;
+					if (oy > 0.020f)
+						oy = 0.020f;
+				}
 			}
 
 			int idx = (y * DISP_W + x) * 4;
@@ -361,6 +396,10 @@ static void *beauty_create(obs_data_t *settings, obs_source_t *source)
 	f->frame_idx = 0;
 	f->log_budget = 3;
 	f->last_face_ns = 0;
+	f->last_anim_ns = 0;
+	f->face_w = 0.0f;
+	f->target_w = 0.0f;
+	f->have_face = false;
 
 	beauty_update(f, settings);
 	blog(LOG_INFO,
@@ -497,32 +536,37 @@ static void do_detect(struct beauty_filter *f, obs_source_t *target,
 	int64_t now = os_gettime_ns();
 
 	if (got) {
+		/* 检测结果只作为「目标值」，真正的缓动在每帧更新 */
 		if (!f->have_face) {
 			f->cx = ncx;
 			f->cy = ncy;
 			f->fw = nw;
 			f->fh = nh;
+			f->tcx = ncx;
+			f->tcy = ncy;
+			f->tfw = nw;
+			f->tfh = nh;
+			f->face_w = 0.0f;
 			f->have_face = true;
 		} else {
 			float a = f->follow;
-			f->cx += (ncx - f->cx) * a;
-			f->cy += (ncy - f->cy) * a;
-			f->fw += (nw - f->fw) * a;
-			f->fh += (nh - f->fh) * a;
+			f->tcx += (ncx - f->tcx) * a;
+			f->tcy += (ncy - f->tcy) * a;
+			f->tfw += (nw - f->tfw) * a;
+			f->tfh += (nh - f->tfh) * a;
 		}
+		f->target_w = 1.0f;
 		f->last_face_ns = now;
 		if (f->log_budget > 0) {
 			f->log_budget--;
 			blog(LOG_INFO,
 			     "[face-beauty] 检测到人脸 box=(%.3f,%.3f) 尺寸=(%.3f,%.3f)",
-			     f->cx, f->cy, f->fw, f->fh);
+			     ncx, ncy, nw, nh);
 		}
 	} else {
-		/* 超过 1.2 秒没检测到就停用瘦脸 */
-		if (f->have_face && (now - f->last_face_ns) > 1200000000LL) {
-			f->have_face = false;
-			blog(LOG_DEBUG, "[face-beauty] 人脸丢失，瘦脸暂停");
-		}
+		/* 超过 0.6 秒没检测到就淡出瘦脸（不是硬关掉） */
+		if (f->have_face && (now - f->last_face_ns) > 600000000LL)
+			f->target_w = 0.0f;
 	}
 }
 
@@ -547,6 +591,26 @@ static void beauty_render(void *data, gs_effect_t *effect)
 	/* 每 N 帧检测一次 */
 	if ((f->frame_idx++ % f->interval) == 0)
 		do_detect(f, target, bw, bh);
+
+	/* 逐帧缓动：框和权重都朝目标值平滑靠拢，避免跳变 */
+	{
+		int64_t now = os_gettime_ns();
+		float dt = f->last_anim_ns ? (float)(now - f->last_anim_ns) / 1e9f
+					   : 0.016f;
+		f->last_anim_ns = now;
+		if (dt > 0.2f)
+			dt = 0.2f;
+		/* 时间常数越大越跟手越快；这里按「每秒 20 次」的收敛速度 */
+		float kf = 1.0f - expf(-dt / 0.09f);
+		float kw = 1.0f - expf(-dt / 0.18f);
+		f->cx += (f->tcx - f->cx) * kf;
+		f->cy += (f->tcy - f->cy) * kf;
+		f->fw += (f->tfw - f->fw) * kf;
+		f->fh += (f->tfh - f->fh) * kf;
+		f->face_w += (f->target_w - f->face_w) * kw;
+		if (f->face_w < 0.002f && f->target_w < 0.01f)
+			f->face_w = 0.0f;
+	}
 
 	disp_build(f);
 	gs_texture_set_image(f->disp_tex, f->disp_pixels, DISP_W * 4, false);
