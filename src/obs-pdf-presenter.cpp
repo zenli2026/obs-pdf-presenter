@@ -17,6 +17,7 @@
 #include <shellapi.h>
 #include <string>
 #include <vector>
+#include <mutex>
 #include <thread>
 #include <algorithm>
 #include <cstring>
@@ -36,7 +37,7 @@
 #endif
 
 #define PLUGIN_NAME    "obs-pdf-presenter"
-#define PLUGIN_VERSION "1.0.0"
+#define PLUGIN_VERSION "1.0.1"
 
 /* 悬浮控制窗消息/控件 ID */
 #define WM_CTRL_REFRESH (WM_USER + 10)
@@ -216,7 +217,12 @@ struct pdf_source {
 	bool autoplay = false;
 	int interval = 5;
 	float acc = 0;   // 自动播放计时（秒）
+	bool reset_on_scene = false; // 切换场景时自动回到第 1 页
 };
+
+/* 活动中的演示文稿源（用于「切换场景自动回第 1 页」） */
+static std::mutex g_src_mutex;
+static std::vector<struct pdf_source *> g_live_sources;
 
 #ifdef PDF_USE_QT
 /* 供原生控制条上显示页码用（只存数值，避免持有源指针造成野指针） */
@@ -723,7 +729,8 @@ static void toggle_autoplay(struct pdf_source *s)
 
 static void restart_playback(struct pdf_source *s)
 {
-	/* 同理，走 obs_source_media_restart 让原生控制条同步状态 */
+	/* 走 obs_source_media_restart 让原生控制条同步状态。
+	 * 注意：重播只回第 1 页，不再强制打开自动播放（避免"莫名其妙自己翻页"）。 */
 	obs_source_media_restart(s->source);
 }
 
@@ -748,8 +755,7 @@ static void media_restart(void *data)
 	struct pdf_source *s = (struct pdf_source *)data;
 	s->acc = 0;
 	obs_data_set_int(s->settings, "page", 1);
-	obs_data_set_bool(s->settings, "autoplay", true);
-	s->autoplay = true;
+	/* 回到第 1 页但保持当前的播放/暂停状态：默认不自动播放 */
 	obs_source_update(s->source, s->settings);
 }
 
@@ -812,6 +818,7 @@ static void update(void *data, obs_data_t *settings)
 	struct pdf_source *s = (struct pdf_source *)data;
 	s->autoplay = obs_data_get_bool(settings, "autoplay");
 	s->interval = (int)obs_data_get_int(settings, "interval");
+	s->reset_on_scene = obs_data_get_bool(settings, "reset_on_scene");
 	if (s->interval < 1)
 		s->interval = 1;
 
@@ -912,6 +919,8 @@ static obs_properties_t *get_properties(void *data)
 	obs_properties_add_bool(props, "autoplay", obs_module_text("Autoplay"));
 	obs_properties_add_int(props, "interval", obs_module_text("Interval"), 1,
 				3600, 1);
+	obs_properties_add_bool(props, "reset_on_scene",
+				obs_module_text("ResetOnScene"));
 	UNUSED_PARAMETER(s);
 	return props;
 }
@@ -922,6 +931,7 @@ static void get_defaults(obs_data_t *settings)
 	obs_data_set_default_int(settings, "page", 1);
 	obs_data_set_default_bool(settings, "autoplay", false);
 	obs_data_set_default_int(settings, "interval", 5);
+	obs_data_set_default_bool(settings, "reset_on_scene", false);
 }
 
 /* ============ 用页码盖掉 OBS 原生控制条里的进度条（Qt 层） ============
@@ -1078,6 +1088,44 @@ static void frontend_event_cb(enum obs_frontend_event event, void *ptr)
 }
 #endif
 
+/* ============ 切换场景自动回到第 1 页 ============
+ * 勾选了「切换场景时自动回到第 1 页」的演示文稿源，在前端场景切换后
+ * 会重置到第 1 页（保持原来的播放/暂停状态，不会自己开始播放）。 */
+static void scene_reset_all(void)
+{
+	std::vector<struct pdf_source *> list;
+	{
+		std::lock_guard<std::mutex> lk(g_src_mutex);
+		list = g_live_sources;
+	}
+	for (struct pdf_source *s : list) {
+		if (!s || !s->reset_on_scene || !s->doc || s->pageCount <= 0)
+			continue;
+		int cur = (int)obs_data_get_int(s->settings, "page");
+		s->acc = 0;
+		if (cur == 1 && s->curPage == 1) {
+			continue;
+		}
+		obs_data_set_int(s->settings, "page", 1);
+		obs_source_update(s->source, s->settings);
+		blog(LOG_INFO,
+		     "[pdf-presenter] 切换场景：演示文稿已复位到第 1 页");
+	}
+}
+
+static void frontend_event_cb(enum obs_frontend_event event, void *ptr)
+{
+	UNUSED_PARAMETER(ptr);
+	if (event == OBS_FRONTEND_EVENT_SCENE_CHANGED)
+		scene_reset_all();
+#ifdef PDF_USE_QT
+	else if (event == OBS_FRONTEND_EVENT_FINISHED_LOADING)
+		start_page_overlay();
+	else if (event == OBS_FRONTEND_EVENT_EXIT)
+		stop_page_overlay();
+#endif
+}
+
 static void *create(obs_data_t *settings, obs_source_t *source)
 {
 	struct pdf_source *s = new struct pdf_source();
@@ -1098,6 +1146,10 @@ static void *create(obs_data_t *settings, obs_source_t *source)
 	obs_hotkey_register_source(source, "obs-pdf-presenter.restart",
 				   obs_module_text("Hotkey.Restart"),
 				   hotkey_restart, s);
+	{
+		std::lock_guard<std::mutex> lk(g_src_mutex);
+		g_live_sources.push_back(s);
+	}
 	return s;
 }
 
@@ -1106,6 +1158,12 @@ static void destroy(void *data)
 	struct pdf_source *s = (struct pdf_source *)data;
 	if (!s)
 		return;
+	{
+		std::lock_guard<std::mutex> lk(g_src_mutex);
+		g_live_sources.erase(
+			std::remove(g_live_sources.begin(), g_live_sources.end(), s),
+			g_live_sources.end());
+	}
 #ifdef PDF_USE_QT
 	if (g_overlay_src == s) {
 		g_overlay_src = nullptr;
@@ -1173,8 +1231,9 @@ bool obs_module_load(void)
 	registered = true;
 	multiview_module_load();
 
-#ifdef PDF_USE_QT
 	obs_frontend_add_event_callback(frontend_event_cb, nullptr);
+
+#ifdef PDF_USE_QT
 	start_page_overlay(); /* 若前端已就绪，立即开始覆盖进度条 */
 #endif
 
@@ -1184,8 +1243,8 @@ bool obs_module_load(void)
 
 void obs_module_unload(void)
 {
-#ifdef PDF_USE_QT
 	obs_frontend_remove_event_callback(frontend_event_cb, nullptr);
+#ifdef PDF_USE_QT
 	stop_page_overlay();
 #endif
 	multiview_module_unload();
