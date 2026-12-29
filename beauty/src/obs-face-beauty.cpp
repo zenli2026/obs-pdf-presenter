@@ -22,6 +22,7 @@
 #include <opencv2/objdetect.hpp>
 
 #include <cmath>
+#include <cstdio>
 #include <string>
 
 #define PLUGIN_VERSION "1.0.0"
@@ -279,6 +280,8 @@ struct beauty_filter {
 	float cx, cy, fw, fh; /* 归一化 */
 	int64_t last_face_ns;
 	int log_budget;
+	int dbg_left;
+	bool dumped;
 };
 
 /* 生成一张全 0.5（无位移）的贴图 */
@@ -362,9 +365,14 @@ static bool detect_face(struct beauty_filter *f, const uint8_t *bgra,
 		return false;
 	}
 
+	if (f->dbg_left > 0) {
+		f->dbg_left--;
+		blog(LOG_INFO, "[face-beauty] dbg detect 输入 %dx%d rows=%d", (int)w,
+		     (int)h, faces.rows);
+	}
+
 	if (faces.rows <= 0)
 		return false;
-
 	int best = 0;
 	float best_area = 0.0f;
 	for (int i = 0; i < faces.rows; i++) {
@@ -450,6 +458,8 @@ static void *beauty_create(obs_data_t *settings, obs_source_t *source)
 
 	f->frame_idx = 0;
 	f->log_budget = 3;
+	f->dbg_left = 5;
+	f->dumped = false;
 	f->last_face_ns = 0;
 
 	beauty_update(f, settings);
@@ -570,6 +580,23 @@ static void do_detect(struct beauty_filter *f, obs_source_t *target,
 	float ncx = 0.0f, ncy = 0.0f, nw = 0.0f, nh = 0.0f;
 	bool got = detect_face(f, data, linesize, DET_W, DET_H, &ncx, &ncy,
 			       &nw, &nh);
+	if (!f->dumped && data) {
+		f->dumped = true;
+		FILE *fp = fopen("C:\\Users\\Public\\fbdet.ppm", "wb");
+		if (fp) {
+			fprintf(fp, "P6\n%d %d\n255\n", DET_W, DET_H);
+			for (uint32_t y = 0; y < DET_H; y++) {
+				const uint8_t *row = data + (size_t)y * linesize;
+				for (uint32_t x = 0; x < DET_W; x++) {
+					fputc(row[x * 4 + 0], fp);
+					fputc(row[x * 4 + 1], fp);
+					fputc(row[x * 4 + 2], fp);
+				}
+			}
+			fclose(fp);
+		}
+		blog(LOG_INFO, "[face-beauty] dbg dump ppm linesize=%u", linesize);
+	}
 	gs_stagesurface_unmap(f->stage);
 
 	int64_t now = os_gettime_ns();
