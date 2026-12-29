@@ -18,6 +18,7 @@
 #include <string>
 #include <vector>
 #include <mutex>
+#include <atomic>
 #include <thread>
 #include <algorithm>
 #include <cstring>
@@ -37,7 +38,7 @@
 #endif
 
 #define PLUGIN_NAME    "obs-pdf-presenter"
-#define PLUGIN_VERSION "1.0.3"
+#define PLUGIN_VERSION "1.0.4"
 
 /* 悬浮控制窗消息/控件 ID */
 #define WM_CTRL_REFRESH (WM_USER + 10)
@@ -223,6 +224,9 @@ struct pdf_source {
 /* 活动中的演示文稿源（用于「切换场景自动回第 1 页」） */
 static std::mutex g_src_mutex;
 static std::vector<struct pdf_source *> g_live_sources;
+/* 插件已卸载标记：卸载后 libobs 仍可能在任务线程上延迟销毁来源，
+ * 那时不能再调用 pdfium（库已卸载会 c0000005）。 */
+static std::atomic<bool> g_pdfium_shutdown{false};
 
 #ifdef PDF_USE_QT
 /* 供原生控制条上显示页码用（只存数值，避免持有源指针造成野指针） */
@@ -1238,7 +1242,7 @@ static void destroy(void *data)
 #endif
 	if (s->cw)
 		close_ctrl_window(s);
-	if (s->doc)
+	if (s->doc && !g_pdfium_shutdown.load())
 		pFPDF_CloseDocument(s->doc);
 	if (s->tex)
 		gs_texture_destroy(s->tex);
@@ -1360,13 +1364,16 @@ bool obs_module_load(void)
 
 void obs_module_unload(void)
 {
+	/* 先标记「pdfium 不可再用」：OBS 退出时来源是在任务线程上延迟销毁的，
+	 * 若在这里就 FPDF_DestroyLibrary，随后 destroy() 再碰 pdfium 会崩。
+	 * 库本身由进程退出时统一卸载，内存由系统回收，不需要手动 Destroy。 */
+	g_pdfium_shutdown = true;
+
 	obs_frontend_remove_event_callback(frontend_event_cb, nullptr);
 #ifdef PDF_USE_QT
 	stop_page_overlay();
 #endif
 	multiview_module_unload();
-	if (registered && pdfium_ok())
-		pFPDF_DestroyLibrary();
 	registered = false;
 	blog(LOG_INFO, "[pdf-presenter] 插件已卸载");
 }
