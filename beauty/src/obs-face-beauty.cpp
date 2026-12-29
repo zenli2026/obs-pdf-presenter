@@ -602,6 +602,41 @@ static void do_detect(struct beauty_filter *f, obs_source_t *target,
 	}
 	gs_stagesurface_unmap(f->stage);
 
+	/* dbg: 用纯白 sprite 测读回通路 */
+	if (f->dbg_left >= 5) {
+		gs_texrender_reset(f->small_tr);
+		if (gs_texrender_begin(f->small_tr, DET_W, DET_H)) {
+			struct vec4 cc;
+			vec4_set(&cc, 0.0f, 0.0f, 0.0f, 1.0f);
+			gs_clear(GS_CLEAR_COLOR, &cc, 0.0f, 0);
+			gs_matrix_push();
+			gs_matrix_identity();
+			gs_ortho(0.0f, (float)DET_W, 0.0f, (float)DET_H, -100.0f, 100.0f);
+			gs_draw_sprite(nullptr, 0, DET_W, DET_H);
+			gs_matrix_pop();
+			gs_texrender_end(f->small_tr);
+		}
+		gs_stage_texture(f->stage, gs_texrender_get_texture(f->small_tr));
+		uint8_t *d2 = nullptr;
+		uint32_t ls2 = 0;
+		if (gs_stagesurface_map(f->stage, &d2, &ls2)) {
+			FILE *fp = fopen("C:\\Users\\Public\\fbdet2.ppm", "wb");
+			if (fp) {
+				fprintf(fp, "P6\n%d %d\n255\n", DET_W, DET_H);
+				for (uint32_t y = 0; y < DET_H; y++) {
+					const uint8_t *row = d2 + (size_t)y * ls2;
+					for (uint32_t x = 0; x < DET_W; x++) {
+						fputc(row[x * 4 + 0], fp);
+						fputc(row[x * 4 + 1], fp);
+						fputc(row[x * 4 + 2], fp);
+					}
+				}
+				fclose(fp);
+			}
+			gs_stagesurface_unmap(f->stage);
+		}
+	}
+
 	int64_t now = os_gettime_ns();
 
 	if (got) {
