@@ -38,7 +38,7 @@
 #include <algorithm>
 
 #define PLUGIN_NAME "obs-web-remote"
-#define PLUGIN_VERSION "1.0.17"
+#define PLUGIN_VERSION "1.0.18"
 
 #define DEFAULT_PORT 8899
 #define THUMB_W 320
@@ -1126,7 +1126,7 @@ static const char *PAGE_HTML =
 	"renderEditor();}catch(err){alert('这个文件不是有效的流程 JSON')}};"
 	"rd.readAsText(f);e.target.value='';};"
 	"var pa=document.getElementById('pa');"
-	"var musSeq=0,musLib=[],musCur='';"
+	"var musSeq=0,musVSeq=-1,musLib=[],musCur='';"
 	"function musSrc(n){return '/api/music?action=file&n='+encodeURIComponent(n)}"
 	"function itemMusic(it){"
 	"var m=it.m;if(!m){m=it.a?[it.a]:[];it.m=m;}return m;}"
@@ -1179,7 +1179,10 @@ static const char *PAGE_HTML =
 	"function musTick(){"
 	"api('/api/music?action=status').then(function(r){return r.json()})"
 	".then(function(j){if(!j)return;"
-	"if(j.seq!==musSeq){musSeq=j.seq;musApply(j.cmd,j.name,j.vol);}})"
+	"if(j.seq!==musSeq){musSeq=j.seq;musVSeq=j.vseq;"
+	"musApply(j.cmd,j.name,j.vol);return;}"
+	"if(j.vseq!=null&&j.vseq!==musVSeq){musVSeq=j.vseq;"
+	"if(isPC&&musCur)setVolPct(j.vol);}})"
 	".catch(function(){});}"
 	"setInterval(musTick,700);"
 	"document.getElementById('musStop').onclick=stopMusic;"
@@ -1200,8 +1203,7 @@ static const char *PAGE_HTML =
 	"if(isPC){h+='<button data-mren=\"'+i+'\">改名</button>';"
 	"h+='<button data-mrm=\"'+i+'\">删除</button>';}"
 	"h+='<div class=\"mvol\">音量 <input type=\"range\" min=\"0\" max=\"200\""
-	" step=\"5\" value=\"'+vv+'\" data-mvol=\"'+i+'\""
-	" '+(isPC?'':'disabled')+'><b>'+vv+'%</b></div>';"
+	" step=\"5\" value=\"'+vv+'\" data-mvol=\"'+i+'\"><b>'+vv+'%</b></div>';"
 	"h+='</div>';});"
 	"box.innerHTML=h;}"
 	"function loadMusic(){return api('/api/music?action=list')"
@@ -1239,18 +1241,25 @@ static const char *PAGE_HTML =
 	".then(function(r){return r.json()})"
 	".then(function(j){if(!j||!j.ok){alert('删除失败');return;}loadMusic();})"
 	".catch(function(){});}});"
+	"var volTimer=null;"
+	"function postVol(mm){"
+	"if(!mm)return;"
+	"fetch('/api/music?action=vol&n='+encodeURIComponent(mm.name)+"
+	"'&v='+mm.vol).then(function(r){return r.json()})"
+	".then(function(j){if(j&&j.vol!=null)mm.vol=j.vol;}).catch(function(){});}"
 	"document.getElementById('musList').addEventListener('input',function(e){"
 	"var s=e.target.closest('[data-mvol]');if(!s)return;"
 	"var mi=+s.getAttribute('data-mvol');var mm=musLib[mi];if(!mm)return;"
 	"var v=+s.value;mm.vol=v;"
 	"var lab=s.parentNode.querySelector('b');if(lab)lab.textContent=v+'%';"
-	"if(musCur===mm.name)setVolPct(v);});"
+	"if(isPC&&musCur===mm.name)setVolPct(v);"
+	"if(volTimer)clearTimeout(volTimer);"
+	"volTimer=setTimeout(function(){postVol(mm);},160);});"
 	"document.getElementById('musList').addEventListener('change',function(e){"
-	"var s=e.target.closest('[data-mvol]');if(!s||!isPC)return;"
+	"var s=e.target.closest('[data-mvol]');if(!s)return;"
 	"var mi=+s.getAttribute('data-mvol');var mm=musLib[mi];if(!mm)return;"
-	"fetch('/api/music?action=vol&n='+encodeURIComponent(mm.name)+"
-	"'&v='+mm.vol).then(function(r){return r.json()})"
-	".then(function(j){if(j&&j.vol!=null)mm.vol=j.vol;}).catch(function(){});});"
+	"if(volTimer)clearTimeout(volTimer);"
+	"postVol(mm);});"
 	"function readAsB64(blob){return new Promise(function(res,rej){"
 	"var rd=new FileReader();rd.onload=function(){"
 	"var s=String(rd.result||'');res(s.slice(s.indexOf(',')+1));};"
@@ -1533,6 +1542,7 @@ static std::string music_content_type(const std::string &name)
 
 /* 播放指令：seq 一变，电脑端页面就执行一次 play/stop */
 static int read_music_vol(const std::string &name);
+static std::atomic<int> g_vol_rev{0};
 
 static std::mutex g_play_mtx;
 static int g_play_seq = 0;
@@ -1543,9 +1553,16 @@ static int g_play_vol = 100;
 static std::string play_state_json()
 {
 	std::lock_guard<std::mutex> lk(g_play_mtx);
+	int vol = 100;
+	if (g_play_cmd == "play" && !g_play_name.empty()) {
+		/* 现读，这样播放中在手机上改音量也能马上生效 */
+		vol = read_music_vol(g_play_name);
+		g_play_vol = vol;
+	}
 	return "{\"seq\":" + std::to_string(g_play_seq) + ",\"cmd\":\"" +
 	       g_play_cmd + "\",\"name\":\"" + g_play_name + "\",\"vol\":" +
-	       std::to_string(g_play_vol) + "}";
+	       std::to_string(vol) + ",\"vseq\":" +
+	       std::to_string(g_vol_rev.load()) + "}";
 }
 
 static void set_play_state(const std::string &cmd, const std::string &name)
@@ -1696,6 +1713,7 @@ static bool write_music_vol(const std::string &name, int vol)
 	std::string path = music_dir() + "\\" + n + ".vol";
 	if (vol == 100) {
 		DeleteFileA(path.c_str());
+		g_vol_rev.fetch_add(1);
 		return true;
 	}
 	FILE *f = fopen(path.c_str(), "wb");
@@ -1704,6 +1722,7 @@ static bool write_music_vol(const std::string &name, int vol)
 	std::string s = std::to_string(vol);
 	bool ok = fwrite(s.data(), 1, s.size(), f) == s.size();
 	fclose(f);
+	g_vol_rev.fetch_add(1);
 	return ok;
 }
 
