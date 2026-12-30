@@ -41,7 +41,7 @@
 #include <algorithm>
 
 #define PLUGIN_NAME "obs-web-remote"
-#define PLUGIN_VERSION "1.0.20"
+#define PLUGIN_VERSION "1.0.21"
 
 #define DEFAULT_PORT 8899
 #define THUMB_W 320
@@ -1878,6 +1878,7 @@ static long long file_size_of(const std::string &path)
 
 /* 音乐库列表：music 目录下的文件 + 本地引用 */
 static int read_music_vol(const std::string &name);
+static bool is_url_path(const std::string &p);
 
 static std::string list_music_json()
 {
