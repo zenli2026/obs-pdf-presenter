@@ -41,7 +41,7 @@
 #include <algorithm>
 
 #define PLUGIN_NAME "obs-web-remote"
-#define PLUGIN_VERSION "1.0.26"
+#define PLUGIN_VERSION "1.0.27"
 
 #define DEFAULT_PORT 8899
 #define THUMB_W 320
@@ -1232,7 +1232,12 @@ static const char *PAGE_HTML =
 	"bar.querySelector('.t').textContent='正在播放：'+name;}"
 	"else{bar.hidden=true;}"
 	"renderMusic();lastFlowSig='';"
-	"if(!document.getElementById('flowView').hidden)renderFlow();}"
+	"if(!document.getElementById('flowView').hidden){"
+	/* 重画流程列表会把滚动位置顶回顶部，这里记住并还原，点音乐不再跳 */
+	"var fy=window.pageYOffset||document.documentElement.scrollTop||0;"
+	"renderFlow();window.scrollTo(0,fy);"
+	"if(window.requestAnimationFrame)requestAnimationFrame(function(){"
+	"window.scrollTo(0,fy);});}}"
 	"var actx=null,gain=null;"
 	"function ensureGain(){"
 	"try{if(!actx){var AC=window.AudioContext||window.webkitAudioContext;"
