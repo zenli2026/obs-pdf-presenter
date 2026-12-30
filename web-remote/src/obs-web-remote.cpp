@@ -41,7 +41,7 @@
 #include <algorithm>
 
 #define PLUGIN_NAME "obs-web-remote"
-#define PLUGIN_VERSION "1.0.29"
+#define PLUGIN_VERSION "1.0.30"
 
 #define DEFAULT_PORT 8899
 #define THUMB_W 320
@@ -877,6 +877,7 @@ static const char *PAGE_HTML =
 	"</button><button id=\"kR\">右 ▶<span class=\"lbl\">下一页</span>"
 	"</button></div><script>"
 	"var state=null,openScene=null,showThumb=false,lastSig='',lastThumb=null;"
+	"var optimisticUntil=0;"
 	"var isPC=!/Android|iPhone|iPad|iPod|Mobile|HarmonyOS|Windows Phone/i"
 	".test(navigator.userAgent);var isPhone=!isPC;var musTarget=-1;"
 	"function api(p){return fetch(p,{cache:'no-store'}).then(function(r){"
@@ -942,8 +943,10 @@ static const char *PAGE_HTML =
 	/* 手机上先本地变色，不等服务器回话，慢网络也不会有"点了没反应" */
 	"state.scenes.forEach(function(x){x.current=(x.name===s.name)});"
 	"state.current=s.name;render();"
+	"optimisticUntil=Date.now()+2500;"
 	"api('/api/scene?name='+encodeURIComponent(s.name))"
-	".catch(function(){tick();});});"
+	".then(function(){optimisticUntil=0;})"
+	".catch(function(){optimisticUntil=0;tick();});});"
 	"function openSources(i){"
 	"var s=state.scenes[i];openScene=i;"
 	"document.getElementById('sheetTitle').textContent=s.name;"
@@ -1059,8 +1062,10 @@ static const char *PAGE_HTML =
 	/* 同样先本地点亮，再发指令；不重画流程，页面不跳 */
 	"if(state){state.scenes.forEach(function(x){x.current=(x.name===it.s)});"
 	"state.current=it.s;}"
+	"optimisticUntil=Date.now()+2500;"
 	"api('/api/scene?name='+encodeURIComponent(it.s))"
-	".catch(function(){tick();});});"
+	".then(function(){optimisticUntil=0;})"
+	".catch(function(){optimisticUntil=0;tick();});});"
 	"function renderEditor(){"
 	"var box=document.getElementById('flowRows');var names=sceneNames();var h='';"
 	"flowDraft.forEach(function(it,i){"
@@ -1635,7 +1640,12 @@ static const char *PAGE_HTML =
 	"function(b){b.onclick=function(){showTab(b.getAttribute('data-tab'))};});"
 	"if(location.hash==='#flow')showTab('flow');"
 	"function tick(){api('/api/state').then(function(r){return r.json()})"
-	".then(function(j){state=j;render();"
+	".then(function(j){"
+	/* 刚点过场景：别用上一轮旧状态把界面顶回去 */
+	"if(j&&state&&optimisticUntil&&Date.now()<optimisticUntil){"
+	"var lc=state.current;j.current=lc;"
+	"if(j.scenes)j.scenes.forEach(function(x){x.current=(x.name===lc)});}"
+	"state=j;render();"
 	"if(j&&j.music)musSync(j.music);"
 	"if(!document.getElementById('flowView').hidden)renderFlow();"
 	"}).catch(function(){})}"
