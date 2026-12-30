@@ -26,7 +26,7 @@
     },
     "name": "obs-web-remote",
     "displayName": "网页远程控制",
-    "version": "1.0.28",
+    "version": "1.0.29",
     "author": "zenli2026",
     "website": "https://github.com/zenli2026/obs-web-remote",
     "email": "zenlwq@qq.com"

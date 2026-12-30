@@ -41,7 +41,7 @@
 #include <algorithm>
 
 #define PLUGIN_NAME "obs-web-remote"
-#define PLUGIN_VERSION "1.0.28"
+#define PLUGIN_VERSION "1.0.29"
 
 #define DEFAULT_PORT 8899
 #define THUMB_W 320
@@ -939,9 +939,11 @@ static const char *PAGE_HTML =
 	"if(gear){openSources(+gear.getAttribute('data-gear'));return;}"
 	"var card=e.target.closest('.card');if(!card)return;"
 	"var s=state.scenes[+card.getAttribute('data-i')];"
-	"api('/api/scene?name='+encodeURIComponent(s.name)).then(function(){"
+	/* 手机上先本地变色，不等服务器回话，慢网络也不会有"点了没反应" */
 	"state.scenes.forEach(function(x){x.current=(x.name===s.name)});"
-	"state.current=s.name;render();})});"
+	"state.current=s.name;render();"
+	"api('/api/scene?name='+encodeURIComponent(s.name))"
+	".catch(function(){tick();});});"
 	"function openSources(i){"
 	"var s=state.scenes[i];openScene=i;"
 	"document.getElementById('sheetTitle').textContent=s.name;"
@@ -1054,10 +1056,11 @@ static const char *PAGE_HTML =
 	"var it=(flow.items||[])[idx];if(!it)return;"
 	"if(!it.s){alert('这个环节还没关联场景');return;}"
 	"flowActive=idx;saveActive();updateFlowLive();"
-	"api('/api/scene?name='+encodeURIComponent(it.s)).then(function(){"
+	/* 同样先本地点亮，再发指令；不重画流程，页面不跳 */
 	"if(state){state.scenes.forEach(function(x){x.current=(x.name===it.s)});"
 	"state.current=it.s;}"
-	"renderFlow();updateFlowLive();}).catch(function(){});});"
+	"api('/api/scene?name='+encodeURIComponent(it.s))"
+	".catch(function(){tick();});});"
 	"function renderEditor(){"
 	"var box=document.getElementById('flowRows');var names=sceneNames();var h='';"
 	"flowDraft.forEach(function(it,i){"
@@ -1283,24 +1286,21 @@ static const char *PAGE_HTML =
 	"function playMusic(nm){"
 	"var v=100;"
 	"for(var i=0;i<musLib.length;i++){if(musLib[i].name===nm)v=musLib[i].vol;}"
+	/* 先本地生效（顶部条、按钮文字、电脑出声），不等网络回话 */
+	"musApply('play',nm,v);"
 	"fetch('/api/music?action=play&n='+encodeURIComponent(nm))"
 	".then(function(r){return r.json()})"
-	".then(function(j){if(j&&j.seq){musSeq=j.seq;"
-	"musApply('play',nm,(j&&j.vol!=null)?j.vol:v);}})"
-	".catch(function(){});}"
+	".then(function(j){if(j&&j.seq){musSeq=j.seq;musVSeq=j.vseq;"
+	"if(j.vol!=null&&j.vol!==v){musApply('play',nm,j.vol);}}});}"
 	"function stopMusic(){"
+	"musApply('stop','');"
 	"fetch('/api/music?action=stop').then(function(r){return r.json()})"
-	".then(function(j){if(j&&j.seq){musSeq=j.seq;musApply('stop','');}})"
-	".catch(function(){});}"
-	"function musTick(){"
-	"api('/api/music?action=status').then(function(r){return r.json()})"
-	".then(function(j){if(!j)return;"
+	".then(function(j){if(j&&j.seq){musSeq=j.seq;}});}"
+	"function musSync(j){if(!j)return;"
 	"if(j.seq!==musSeq){musSeq=j.seq;musVSeq=j.vseq;"
 	"musApply(j.cmd,j.name,j.vol);return;}"
 	"if(j.vseq!=null&&j.vseq!==musVSeq){musVSeq=j.vseq;"
-	"if(isPC&&musCur)setVolPct(j.vol);}})"
-	".catch(function(){});}"
-	"setInterval(musTick,700);"
+	"if(isPC&&musCur)setVolPct(j.vol);}}"
 	"document.getElementById('musStop').onclick=stopMusic;"
 	"document.getElementById('musAddUrl').onclick=function(){"
 	"var u=prompt('音频直链（http / https，mp3 等）：','');if(!u)return;"
@@ -1636,10 +1636,11 @@ static const char *PAGE_HTML =
 	"if(location.hash==='#flow')showTab('flow');"
 	"function tick(){api('/api/state').then(function(r){return r.json()})"
 	".then(function(j){state=j;render();"
+	"if(j&&j.music)musSync(j.music);"
 	"if(!document.getElementById('flowView').hidden)renderFlow();"
 	"}).catch(function(){})}"
-	"syncPptExt();loadFlow();loadMusic();musTick();tick();"
-	"setInterval(tick,1500);"
+	"syncPptExt();loadFlow();loadMusic();tick();"
+	"setInterval(tick,1200);"
 	"if(isPhone){['musUp','musImp','musAddLocal','musAddUrl','musExp','musPack']"
 	".forEach(function(id){var e=document.getElementById(id);"
 	"if(e)e.hidden=true;});}"
@@ -3115,7 +3116,14 @@ static void handle_client(SOCKET s)
 		send_response(s, "text/html; charset=utf-8", PAGE_HTML,
 			      strlen(PAGE_HTML));
 	} else if (path == "/api/state") {
+		/* 把音乐状态并进来，手机端每轮只发一个请求，
+		   慢网络下也不会两路轮询互相排队 */
 		std::string j = build_state_json();
+		if (!j.empty() && j[j.size() - 1] == '}')
+			j.erase(j.size() - 1);
+		j += ",\"music\":";
+		j += play_state_json();
+		j += "}";
 		send_response(s, "application/json; charset=utf-8", j.data(),
 			      j.size());
 	} else if (path == "/api/scene") {
