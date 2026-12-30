@@ -25,7 +25,7 @@
 #include <cstdio>
 #include <string>
 
-#define PLUGIN_VERSION "1.0.8"
+#define PLUGIN_VERSION "1.0.9"
 
 /* 检测用小图尺寸 */
 #define DET_W 320
@@ -56,6 +56,15 @@ uniform float rosyAmt;
 uniform float showBox;
 uniform float2 texel;
 uniform float4 faceBox;
+
+uniform float4 eyeL;    /* xy 中心, z 半径x, w 半径y（uv 单位） */
+uniform float4 eyeR;
+uniform float4 nose;    /* xy 中心, z 半径x, w 半径y */
+uniform float4 mouth;
+uniform float eyeAmt;
+uniform float noseAmt;
+uniform float mouthAmt;
+uniform float lipAmt;
 
 sampler_state def_sampler {
 	Filter   = Linear;
@@ -92,9 +101,9 @@ float skinMask(float3 c)
 	float cb = (c.b - y) * 0.564 + 0.5;
 	float cr = (c.r - y) * 0.713 + 0.5;
 	float m = 1.0;
-	m *= smoothstep(0.06, 0.16, y) * (1.0 - smoothstep(0.92, 1.0, y));
-	m *= smoothstep(0.26, 0.35, cb) * (1.0 - smoothstep(0.52, 0.60, cb));
-	m *= smoothstep(0.49, 0.55, cr) * (1.0 - smoothstep(0.68, 0.75, cr));
+	m *= smoothstep(0.03, 0.12, y) * (1.0 - smoothstep(0.92, 1.0, y));
+	m *= smoothstep(0.24, 0.33, cb) * (1.0 - smoothstep(0.54, 0.62, cb));
+	m *= smoothstep(0.47, 0.54, cr) * (1.0 - smoothstep(0.70, 0.78, cr));
 	return saturate(m);
 }
 
@@ -131,6 +140,36 @@ float3 bilatTap(float2 uv, float3 c0, float2 r, float sigma)
 	return acc / wsum;
 }
 
+/* 以 c 为中心做局部放大（大眼睛）：amt>0 放大 */
+float2 zoomAt(float2 uv, float2 c, float2 r, float amt)
+{
+	float2 d = uv - c;
+	float2 n = d / max(r, float2(0.00001, 0.00001));
+	float dist = length(n);
+	float w = 1.0 - smoothstep(0.45, 1.0, dist);
+	return c + d * (1.0 - amt * w);
+}
+
+/* 以 c 为中心横向收窄（鼻子、嘴宽）：amt>0 变窄 */
+float2 pinchX(float2 uv, float2 c, float2 r, float amt)
+{
+	float2 d = uv - c;
+	float2 n = d / max(r, float2(0.00001, 0.00001));
+	float dist = length(n);
+	float w = 1.0 - smoothstep(0.40, 1.0, dist);
+	return float2(c.x + d.x * (1.0 + amt * w), uv.y);
+}
+
+/* 以 c 为中心纵向收窄（唇厚）：amt>0 变薄 */
+float2 pinchY(float2 uv, float2 c, float2 r, float amt)
+{
+	float2 d = uv - c;
+	float2 n = d / max(r, float2(0.00001, 0.00001));
+	float dist = length(n);
+	float w = 1.0 - smoothstep(0.35, 1.0, dist);
+	return float2(uv.x, c.y + d.y * (1.0 + amt * w));
+}
+
 float4 PS(VertOut v) : TARGET
 {
 	float2 uv = v.uv;
@@ -141,17 +180,38 @@ float4 PS(VertOut v) : TARGET
 		wuv = uv + d * slim;
 	}
 
+	/* 大眼睛：围绕两个眼部中心局部放大 */
+	if (eyeAmt > 0.001) {
+		wuv = zoomAt(wuv, eyeL.xy, eyeL.zw, eyeAmt * 0.55);
+		wuv = zoomAt(wuv, eyeR.xy, eyeR.zw, eyeAmt * 0.55);
+	}
+
+	/* 鼻翼收窄 */
+	if (noseAmt > 0.001)
+		wuv = pinchX(wuv, nose.xy, nose.zw, noseAmt * 0.55);
+
+	/* 嘴宽收窄 + 唇厚变薄 */
+	if (mouthAmt > 0.001)
+		wuv = pinchX(wuv, mouth.xy, mouth.zw, mouthAmt * 0.50);
+	if (lipAmt > 0.001)
+		wuv = pinchY(wuv, mouth.xy, mouth.zw, lipAmt * 0.65);
+
 	float3 c = sampleImg(wuv);
 	float3 o = c;
 	float skin = skinMask(c);
 
 	if (smoothAmt > 0.001) {
-		/* 双尺度保边模糊：小半径保住毛孔质感，大半径压肤色不均 */
-		float2 p1 = texel * 3.0;
+		/* 暗部自适应：暗的地方噪点更明显，加大半径与颜色容差 */
+		float lum = dot(c, float3(0.299, 0.587, 0.114));
+		float dark = saturate(1.0 - lum * 1.6);
+		float rscale = 1.0 + 0.85 * dark;
+		float sscale = 1.0 + 1.25 * dark;
+
+		float2 p1 = texel * 3.0 * rscale;
 		float3 b1 = (sampleImg(wuv + float2(p1.x, 0)) + sampleImg(wuv - float2(p1.x, 0)) +
 			     sampleImg(wuv + float2(0, p1.y)) + sampleImg(wuv - float2(0, p1.y))) * 0.25;
-		float3 b3 = bilatTap(wuv, c, texel * 8.0, 0.12);
-		float2 p2 = texel * 4.2;
+		float3 b3 = bilatTap(wuv, c, texel * 8.0 * rscale, 0.12 * sscale);
+		float2 p2 = texel * 4.2 * rscale;
 		float3 b2 = (sampleImg(wuv + float2(p2.x, 0)) + sampleImg(wuv - float2(p2.x, 0)) +
 			     sampleImg(wuv + float2(0, p2.y)) + sampleImg(wuv - float2(0, p2.y))) * 0.25;
 		float3 sm = lerp(lerp(b1, b2, 0.55), b3, 0.55);
@@ -209,6 +269,14 @@ struct beauty_filter {
 	gs_eparam_t *p_texel;
 	gs_eparam_t *p_facebox;
 	gs_eparam_t *p_disp;
+	gs_eparam_t *p_eyeL;
+	gs_eparam_t *p_eyeR;
+	gs_eparam_t *p_nose;
+	gs_eparam_t *p_mouth;
+	gs_eparam_t *p_eyeamt;
+	gs_eparam_t *p_noseamt;
+	gs_eparam_t *p_mouthamt;
+	gs_eparam_t *p_lipamt;
 
 	gs_texture_t *disp_tex;
 	uint8_t disp_pixels[DISP_W * DISP_H * 4];
@@ -243,6 +311,21 @@ struct beauty_filter {
 	float box_y;     /* 检测框纵向偏移（占框高的比例） */
 	float box_h;     /* 检测框高度缩放 */
 	float box_w;     /* 检测框宽度缩放 */
+
+	/* 五官：0~1 强度 */
+	float big_eyes;
+	float nose_slim;
+	float mouth_slim;
+	float lip_thin;
+
+	/* 关键点（归一化到画面，已缓动） */
+	float lex, ley;   /* 左眼 */
+	float rex, rey;   /* 右眼 */
+	float nx_, ny_;   /* 鼻尖 */
+	float mlx, mly;   /* 左嘴角 */
+	float mrx, mry;   /* 右嘴角 */
+	float tlex, tley, trex, trey, tnx, tny, tmlx, tmly, tmrx, tmry;
+	bool have_lm;
 	bool showbox;
 
 	bool have_face;
@@ -384,7 +467,7 @@ static void disp_build(struct beauty_filter *f)
 static bool detect_face(struct beauty_filter *f, const uint8_t *bgra,
 			uint32_t linesize, uint32_t w, uint32_t h,
 			float *out_cx, float *out_cy, float *out_w,
-			float *out_h)
+			float *out_h, float *out_lm)
 {
 	if (!f->det_ok || !f->det)
 		return false;
@@ -425,6 +508,16 @@ static bool detect_face(struct beauty_filter *f, const uint8_t *bgra,
 	*out_cy = (y + fh * 0.5f) / (float)h;
 	*out_w = fw / (float)w;
 	*out_h = fh / (float)h;
+
+	/* YuNet 输出 5 个关键点：右眼、左眼、鼻尖、右嘴角、左嘴角 */
+	if (out_lm && faces.cols >= 14) {
+		for (int i = 0; i < 5; i++) {
+			out_lm[i * 2 + 0] =
+				faces.at<float>(best, 4 + i * 2) / (float)w;
+			out_lm[i * 2 + 1] =
+				faces.at<float>(best, 5 + i * 2) / (float)h;
+		}
+	}
 	return true;
 }
 
@@ -458,6 +551,14 @@ static void *beauty_create(obs_data_t *settings, obs_source_t *source)
 	f->p_texel = gs_effect_get_param_by_name(f->effect, "texel");
 	f->p_facebox = gs_effect_get_param_by_name(f->effect, "faceBox");
 	f->p_disp = gs_effect_get_param_by_name(f->effect, "disp");
+	f->p_eyeL = gs_effect_get_param_by_name(f->effect, "eyeL");
+	f->p_eyeR = gs_effect_get_param_by_name(f->effect, "eyeR");
+	f->p_nose = gs_effect_get_param_by_name(f->effect, "nose");
+	f->p_mouth = gs_effect_get_param_by_name(f->effect, "mouth");
+	f->p_eyeamt = gs_effect_get_param_by_name(f->effect, "eyeAmt");
+	f->p_noseamt = gs_effect_get_param_by_name(f->effect, "noseAmt");
+	f->p_mouthamt = gs_effect_get_param_by_name(f->effect, "mouthAmt");
+	f->p_lipamt = gs_effect_get_param_by_name(f->effect, "lipAmt");
 
 	obs_enter_graphics();
 	f->disp_tex = gs_texture_create(DISP_W, DISP_H, GS_RGBA, 1, nullptr,
@@ -492,6 +593,7 @@ static void *beauty_create(obs_data_t *settings, obs_source_t *source)
 	f->face_w = 0.0f;
 	f->target_w = 0.0f;
 	f->have_face = false;
+	f->have_lm = false;
 
 	beauty_update(f, settings);
 	blog(LOG_INFO,
@@ -567,6 +669,12 @@ static void beauty_update(void *data, obs_data_t *settings)
 		f->box_w = 0.3f;
 	if (f->small_scope < 0.2f)
 		f->small_scope = 0.2f;
+
+	f->big_eyes = (float)obs_data_get_double(settings, "big_eyes") / 100.0f;
+	f->nose_slim = (float)obs_data_get_double(settings, "nose_slim") / 100.0f;
+	f->mouth_slim =
+		(float)obs_data_get_double(settings, "mouth_slim") / 100.0f;
+	f->lip_thin = (float)obs_data_get_double(settings, "lip_thin") / 100.0f;
 
 	/* 预设直接覆盖分段参数；只有「自定义」才用滑杆 */
 	switch (f->preset) {
@@ -665,6 +773,10 @@ static void beauty_get_defaults(obs_data_t *settings)
 	obs_data_set_default_double(settings, "box_y", 0.0);
 	obs_data_set_default_double(settings, "box_h", 100.0);
 	obs_data_set_default_double(settings, "box_w", 100.0);
+	obs_data_set_default_double(settings, "big_eyes", 25.0);
+	obs_data_set_default_double(settings, "nose_slim", 15.0);
+	obs_data_set_default_double(settings, "mouth_slim", 10.0);
+	obs_data_set_default_double(settings, "lip_thin", 0.0);
 }
 
 static obs_properties_t *beauty_get_properties(void *data)
@@ -738,6 +850,22 @@ static obs_properties_t *beauty_get_properties(void *data)
 					u8"检测框宽度缩放", 50.0,
 					200.0, 1.0);
 
+	obs_properties_add_text(p, "hint_face",
+				u8"— 五官微调（需要能检测到人脸，靠眼/鼻/嘴关键点定位）—",
+				OBS_TEXT_INFO);
+	obs_properties_add_float_slider(p, "big_eyes",
+					u8"大眼睛", 0.0,
+					100.0, 1.0);
+	obs_properties_add_float_slider(p, "nose_slim",
+					u8"鼻翼收窄", 0.0,
+					100.0, 1.0);
+	obs_properties_add_float_slider(p, "mouth_slim",
+					u8"嘴宽收窄", 0.0,
+					100.0, 1.0);
+	obs_properties_add_float_slider(p, "lip_thin",
+					u8"唇厚变薄", 0.0,
+					100.0, 1.0);
+
 	obs_properties_add_float_slider(p, "smooth",
 					u8"磨皮",
 					0.0, 200.0, 1.0);
@@ -800,8 +928,9 @@ static void do_detect(struct beauty_filter *f, obs_source_t *target,
 		return;
 
 	float ncx = 0.0f, ncy = 0.0f, nw = 0.0f, nh = 0.0f;
+	float lm[10] = {0};
 	bool got = detect_face(f, data, linesize, DET_W, DET_H, &ncx, &ncy,
-			       &nw, &nh);
+			       &nw, &nh, lm);
 	gs_stagesurface_unmap(f->stage);
 
 
@@ -820,12 +949,36 @@ static void do_detect(struct beauty_filter *f, obs_source_t *target,
 			f->tfh = nh;
 			f->face_w = 0.0f;
 			f->have_face = true;
+
+			f->lex = f->tlex = lm[0];
+			f->ley = f->tley = lm[1];
+			f->rex = f->trex = lm[2];
+			f->rey = f->trey = lm[3];
+			f->nx_ = f->tnx = lm[4];
+			f->ny_ = f->tny = lm[5];
+			f->mlx = f->tmlx = lm[6];
+			f->mly = f->tmly = lm[7];
+			f->mrx = f->tmrx = lm[8];
+			f->mry = f->tmry = lm[9];
+			f->have_lm = true;
 		} else {
 			float a = f->follow;
 			f->tcx += (ncx - f->tcx) * a;
 			f->tcy += (ncy - f->tcy) * a;
 			f->tfw += (nw - f->tfw) * a;
 			f->tfh += (nh - f->tfh) * a;
+
+			f->tlex += (lm[0] - f->tlex) * a;
+			f->tley += (lm[1] - f->tley) * a;
+			f->trex += (lm[2] - f->trex) * a;
+			f->trey += (lm[3] - f->trey) * a;
+			f->tnx += (lm[4] - f->tnx) * a;
+			f->tny += (lm[5] - f->tny) * a;
+			f->tmlx += (lm[6] - f->tmlx) * a;
+			f->tmly += (lm[7] - f->tmly) * a;
+			f->tmrx += (lm[8] - f->tmrx) * a;
+			f->tmry += (lm[9] - f->tmry) * a;
+			f->have_lm = true;
 		}
 		f->target_w = 1.0f;
 		f->last_face_ns = now;
@@ -882,6 +1035,17 @@ static void beauty_render(void *data, gs_effect_t *effect)
 		f->face_w += (f->target_w - f->face_w) * kw;
 		if (f->face_w < 0.002f && f->target_w < 0.01f)
 			f->face_w = 0.0f;
+
+		f->lex += (f->tlex - f->lex) * kf;
+		f->ley += (f->tley - f->ley) * kf;
+		f->rex += (f->trex - f->rex) * kf;
+		f->rey += (f->trey - f->rey) * kf;
+		f->nx_ += (f->tnx - f->nx_) * kf;
+		f->ny_ += (f->tny - f->ny_) * kf;
+		f->mlx += (f->tmlx - f->mlx) * kf;
+		f->mly += (f->tmly - f->mly) * kf;
+		f->mrx += (f->tmrx - f->mrx) * kf;
+		f->mry += (f->tmry - f->mry) * kf;
 	}
 
 	disp_build(f);
@@ -897,6 +1061,21 @@ static void beauty_render(void *data, gs_effect_t *effect)
 	vec4_set(&face, f->cx, f->cy, f->have_face ? f->fw * 0.5f : 0.0f,
 		 f->have_face ? f->fh * 0.5f : 0.0f);
 
+	/* 五官区域：半径按脸的宽度换算，纵向按画面宽高比纠正成圆形 */
+	const float aspect = (float)bw / (float)bh;
+	const float fwid = f->fw * 0.5f;
+	struct vec4 eye_l, eye_r, nose, mouth;
+	float elas = f->have_lm ? f->face_w : 0.0f;
+	float erx = fwid * 0.42f, ery = fwid * 0.42f * aspect;
+	float nrx = fwid * 0.40f, nry = fwid * 0.52f * aspect;
+	float mrx2 = fwid * 0.62f, mry2 = fwid * 0.55f * aspect;
+
+	vec4_set(&eye_l, f->lex, f->ley, erx, ery);
+	vec4_set(&eye_r, f->rex, f->rey, erx, ery);
+	vec4_set(&nose, f->nx_, f->ny_, nrx, nry);
+	vec4_set(&mouth, (f->mlx + f->mrx) * 0.5f,
+		 (f->mly + f->mry) * 0.5f, mrx2, mry2);
+
 	gs_effect_set_texture(f->p_disp, f->disp_tex);
 	gs_effect_set_float(f->p_slim, f->slim);
 	gs_effect_set_float(f->p_maxshift, MAX_SHIFT);
@@ -906,6 +1085,15 @@ static void beauty_render(void *data, gs_effect_t *effect)
 	gs_effect_set_float(f->p_showbox, f->showbox ? 1.0f : 0.0f);
 	gs_effect_set_vec2(f->p_texel, &texel);
 	gs_effect_set_vec4(f->p_facebox, &face);
+
+	gs_effect_set_vec4(f->p_eyeL, &eye_l);
+	gs_effect_set_vec4(f->p_eyeR, &eye_r);
+	gs_effect_set_vec4(f->p_nose, &nose);
+	gs_effect_set_vec4(f->p_mouth, &mouth);
+	gs_effect_set_float(f->p_eyeamt, f->big_eyes * elas);
+	gs_effect_set_float(f->p_noseamt, f->nose_slim * elas);
+	gs_effect_set_float(f->p_mouthamt, f->mouth_slim * elas);
+	gs_effect_set_float(f->p_lipamt, f->lip_thin * elas);
 
 	obs_source_process_filter_end(f->context, f->effect, bw, bh);
 }
