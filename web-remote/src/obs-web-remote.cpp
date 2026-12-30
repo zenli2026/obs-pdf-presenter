@@ -38,7 +38,7 @@
 #include <algorithm>
 
 #define PLUGIN_NAME "obs-web-remote"
-#define PLUGIN_VERSION "1.0.14"
+#define PLUGIN_VERSION "1.0.15"
 
 #define DEFAULT_PORT 8899
 #define THUMB_W 320
@@ -638,6 +638,32 @@ static const char *PAGE_HTML =
 	"#flowRows .mline button{border:0;border-radius:14px;padding:5px 10px;"
 	"font:inherit;font-size:11px;background:#262a30;color:#9aa0a6;flex:none}"
 	"#flowRows .mline button.on{background:#2b2528;color:#8fd18f}"
+	"#musToolbar{display:flex;align-items:center;gap:8px;margin-bottom:12px}"
+	"#musTitle{flex:1;min-width:0;font-size:12px;color:#8b9096;"
+	"white-space:nowrap;overflow:hidden;text-overflow:ellipsis}"
+	"#musToolbar button{border:0;border-radius:20px;padding:8px 12px;"
+	"font:inherit;font-size:12px;background:#212429;color:#e8eaed;flex:none}"
+	"#musList .mrow{display:flex;align-items:center;gap:8px;background:#212429;"
+	"border-radius:10px;padding:10px 12px;margin-bottom:8px}"
+	"#musList .mrow .mn{flex:1;min-width:0;overflow:hidden;"
+	"text-overflow:ellipsis;white-space:nowrap;font-size:14px}"
+	"#musList .mrow .msz{font-size:11px;color:#6f757d;flex:none}"
+	"#musList .mrow button{border:0;border-radius:14px;padding:7px 10px;"
+	"font:inherit;font-size:12px;background:#262a30;color:#9aa0a6;flex:none}"
+	"#musList .mrow button.pl{background:#2b2528;color:#8fd18f}"
+	".seg .mlist{display:flex;flex-wrap:wrap;gap:6px;margin-top:6px}"
+	".seg .mpill{border:0;border-radius:14px;padding:6px 10px;font:inherit;"
+	"font-size:12px;background:#262a30;color:#8fd18f;max-width:100%;"
+	"overflow:hidden;text-overflow:ellipsis;white-space:nowrap}"
+	"#flowRows .mchip{display:flex;align-items:center;gap:2px;"
+	"background:#262a30;border-radius:14px;padding:4px 4px 4px 10px;"
+	"font-size:11px;color:#8fd18f;max-width:100%;min-width:0}"
+	"#flowRows .mchip span{overflow:hidden;text-overflow:ellipsis;"
+	"white-space:nowrap;min-width:0}"
+	"#flowRows .mchip button{border:0;background:transparent;color:#9aa0a6;"
+	"font:inherit;font-size:13px;padding:0 3px;flex:none}"
+	"#flowRows select.madd{flex:none;font-size:11px;padding:4px 6px;"
+	"border-radius:14px;width:auto;max-width:140px}"
 	".seg{display:flex;gap:8px;align-items:stretch;margin-bottom:8px}"
 	".seg .tm{flex:none;width:50px;text-align:right;font-size:12px;"
 	"color:#8b9096;padding-top:14px;font-variant-numeric:tabular-nums}"
@@ -740,14 +766,21 @@ static const char *PAGE_HTML =
 	"</header>"
 	"<div class=\"tabs\"><button class=\"tab on\" data-tab=\"scenes\">场景</button>"
 	"<button class=\"tab\" data-tab=\"flow\">流程</button>"
+	"<button class=\"tab\" data-tab=\"music\">音乐</button>"
 	"<button class=\"tab\" data-tab=\"ppt\">PPT</button></div>"
+	"<div id=\"musBar\" hidden><span>♪</span><span class=\"t\"></span>"
+	"<button id=\"musStop\">停止</button></div>"
 	"<div id=\"scenesView\"><div id=\"grid\"></div></div>"
+	"<div id=\"musicView\" hidden>"
+	"<div id=\"musToolbar\"><span id=\"musTitle\">音乐库</span>"
+	"<button id=\"musUp\">＋ 上传</button>"
+	"<button id=\"musExp\">导出 JSON</button>"
+	"<button id=\"musImp\">导入 JSON</button></div>"
+	"<div id=\"musList\"></div></div>"
 	"<div id=\"flowView\" hidden>"
 	"<div id=\"flowBar\"><span id=\"flowTitle\"></span>"
 	"<button id=\"flowEdit\">编辑</button></div>"
 	"<div id=\"flowList\"></div>"
-	"<div id=\"musBar\" hidden><span>♪</span><span class=\"t\"></span>"
-	"<button id=\"musStop\">停止音乐</button></div>"
 	"<div id=\"flowEditor\" hidden><div id=\"flowRows\"></div>"
 	"<div class=\"frow\"><button id=\"flowAdd\">＋ 添加环节</button>"
 	"<button id=\"flowSave\">保存</button>"
@@ -768,6 +801,8 @@ static const char *PAGE_HTML =
 	"<button id=\"fabPpt\" hidden>外部PPT：关</button>"
 	"<audio id=\"pa\" preload=\"auto\"></audio>"
 	"<input type=\"file\" id=\"musFile\" accept=\"audio/*\" hidden>"
+	"<input type=\"file\" id=\"musImpFile\" accept=\".json,application/json\""
+	" hidden>"
 	"<div id=\"sheet\"><h3><b id=\"sheetTitle\">场景</b>"
 	"<span id=\"sheetClose\">关闭</span></h3><div id=\"rows\"></div></div>"
 	"<div id=\"keybar\"><button id=\"kL\">◀ 左<span class=\"lbl\">上一页</span>"
@@ -924,24 +959,30 @@ static const char *PAGE_HTML =
 	"h+='<div class=\"ln\"></div><div class=\"bd\">';"
 	"if(showThumb&&sc)h+='<img data-ft=\"'+i+'\" src=\"'+thumbSrc(sc)"
 	"+'\" loading=\"lazy\">';"
-	"h+='<div class=\"nm\">'+esc(it.n||('环节 '+(i+1)))"
-	"+(it.a?'<span class=\"mu\">♪ '+esc(it.a)+'</span>':'')+'</div>';"
+	"h+='<div class=\"nm\">'+esc(it.n||('环节 '+(i+1)))+'</div>';"
 	"h+=sc?('<div class=\"sc\">场景：<b>'+esc(sc)+'</b>'"
 	"+(live?' ● 输出中':'')+'</div>'):'<div class=\"sc\">未关联场景</div>';"
+	"var ms=itemMusic(it);"
+	"if(ms.length){h+='<div class=\"mlist\">';"
+	"ms.forEach(function(mn,k){h+='<button class=\"mpill\" data-mplay=\"'+i+':'"
+	"+k+'\" title=\"点一下在电脑上播放\">'+(mn===musCur?'♪ 停止 ':'▶ ')"
+	"+esc(mn)+'</button>'});"
+	"h+='</div>';}"
 	"h+='</div></div>';"
 	"});"
 	"list.innerHTML=h;"
 	"}"
 	"document.getElementById('flowList').addEventListener('click',function(e){"
+	"var mp=e.target.closest('[data-mplay]');"
+	"if(mp){var pk=mp.getAttribute('data-mplay').split(':');"
+	"var mIt=(flow.items||[])[+pk[0]];if(!mIt)return;"
+	"var nm=itemMusic(mIt)[+pk[1]];if(!nm)return;"
+	"if(musCur===nm)stopMusic();else playMusic(nm);return;}"
 	"var seg=e.target.closest('[data-seg]');if(!seg||flowEditing)return;"
 	"var idx=+seg.getAttribute('data-seg');"
 	"var it=(flow.items||[])[idx];if(!it)return;"
 	"if(!it.s){alert('这个环节还没关联场景');return;}"
 	"flowActive=idx;saveActive();updateFlowLive();"
-	"if(it.a){fetch('/api/music?action=play&n='+encodeURIComponent(it.a))"
-	".then(function(r){return r.json()})"
-	".then(function(j){if(j&&j.seq){musSeq=j.seq;musApply('play',it.a);}})"
-	".catch(function(){});}"
 	"api('/api/scene?name='+encodeURIComponent(it.s)).then(function(){"
 	"if(state){state.scenes.forEach(function(x){x.current=(x.name===it.s)});"
 	"state.current=it.s;}"
@@ -960,11 +1001,16 @@ static const char *PAGE_HTML =
 	"+(nm===it.s?' selected':'')+'>'+esc(nm)+'</option>'});"
 	"h+='</select><button class=\"del\" data-del=\"'+i+'\">×</button>';"
 	"if(!isPhone){"
-	"h+='<div class=\"mline\"><button class=\"on\" data-mus=\"'+i+'\">♪ '"
-	"+(it.a?'更换音乐':'插入音乐')+'</button>';"
-	"if(it.a){h+='<span class=\"mn\">'+esc(it.a)+'</span>';"
-	"h+='<button data-musx=\"'+i+'\">删除</button>';}"
-	"h+='</div>';}"
+	"var ms=itemMusic(it);"
+	"h+='<div class=\"mline\">';"
+	"ms.forEach(function(mn,k){h+='<span class=\"mchip\"><span>♪ '+esc(mn)"
+	"+'</span><button data-mrm2=\"'+i+':'+k+'\">×</button></span>';});"
+	"h+='<select class=\"madd\" data-madd=\"'+i+'\">"
+	"<option value=\"\">＋ 加音乐</option>';"
+	"musLib.forEach(function(m){"
+	"if(ms.indexOf(m.name)<0)h+='<option value=\"'+esc(m.name)+'\">'"
+	"+esc(m.name)+'</option>';});"
+	"h+='</select></div>';}"
 	"h+='</div>';"
 	"});"
 	"box.innerHTML=h;"
@@ -989,12 +1035,15 @@ static const char *PAGE_HTML =
 	"var b=e.target.closest('[data-del]');"
 	"if(b){flowDraft.splice(+b.getAttribute('data-del'),1);"
 	"flowActive=-1;saveActive();renderEditor();return;}"
-	"var mb=e.target.closest('[data-mus]');"
-	"if(mb){musTarget=+mb.getAttribute('data-mus');"
-	"document.getElementById('musFile').click();return;}"
-	"var mx=e.target.closest('[data-musx]');"
-	"if(mx){var mi=+mx.getAttribute('data-musx');"
-	"if(flowDraft[mi])flowDraft[mi].a='';renderEditor();}});"
+	"var mx=e.target.closest('[data-mrm2]');"
+	"if(mx){var mk=mx.getAttribute('data-mrm2').split(':');"
+	"var dit=flowDraft[+mk[0]];if(dit){itemMusic(dit).splice(+mk[1],1);}"
+	"renderEditor();return;}});"
+	"document.getElementById('flowRows').addEventListener('change',function(e){"
+	"var sel=e.target.closest('[data-madd]');if(!sel||!sel.value)return;"
+	"var di=+sel.getAttribute('data-madd');"
+	"if(flowDraft[di]){itemMusic(flowDraft[di]).push(sel.value);}"
+	"renderEditor();});"
 	"document.getElementById('flowRows').addEventListener('pointerdown',function(e){"
 	"var g=e.target.closest('[data-grip]');if(!g)return;"
 	"var rows=document.getElementById('flowRows').children;"
@@ -1025,7 +1074,7 @@ static const char *PAGE_HTML =
 	"function openEditor(){"
 	"flowEditing=true;"
 	"flowDraft=(flow.items||[]).map(function(x){"
-	"return {t:x.t||'',n:x.n||'',s:x.s||'',a:x.a||''}});"
+	"return {t:x.t||'',n:x.n||'',s:x.s||'',m:itemMusic(x).slice()}});"
 	"document.getElementById('flowEditor').hidden=false;"
 	"document.getElementById('flowEdit').textContent='取消';renderEditor();}"
 	"function closeEditor(){flowEditing=false;"
@@ -1035,7 +1084,7 @@ static const char *PAGE_HTML =
 	"if(flowEditing)closeEditor();else openEditor();};"
 	"document.getElementById('flowCancel').onclick=closeEditor;"
 	"document.getElementById('flowAdd').onclick=function(){"
-	"flowDraft.push({t:'',n:'',s:(state?state.current:'')});renderEditor();};"
+	"flowDraft.push({t:'',n:'',s:(state?state.current:''),m:[]});renderEditor();};"
 	"document.getElementById('flowSave').onclick=function(){"
 	"var items=flowDraft.filter(function(x){"
 	"return (x.n||'').trim()!==''||(x.s||'').trim()!==''});"
@@ -1062,18 +1111,24 @@ static const char *PAGE_HTML =
 	"var arr=(j&&j.items)?j.items:(Array.isArray(j)?j:null);"
 	"if(!arr)throw 0;"
 	"flowDraft=arr.map(function(x){return {t:(x&&x.t)||'',"
-	"n:(x&&x.n)||'',s:(x&&x.s)||'',a:(x&&x.a)||''}});"
+	"n:(x&&x.n)||'',s:(x&&x.s)||'',"
+	"m:((x&&x.m)||((x&&x.a)?[x.a]:[])).slice()}});"
 	"flowActive=-1;saveActive();"
 	"renderEditor();}catch(err){alert('这个文件不是有效的流程 JSON')}};"
 	"rd.readAsText(f);e.target.value='';};"
 	"var pa=document.getElementById('pa');"
-	"var musSeq=0;"
+	"var musSeq=0,musLib=[],musCur='';"
 	"function musSrc(n){return '/api/music?action=file&n='+encodeURIComponent(n)}"
+	"function itemMusic(it){"
+	"var m=it.m;if(!m){m=it.a?[it.a]:[];it.m=m;}return m;}"
 	"function musShow(cmd,name){"
+	"musCur=cmd==='play'?name:'';"
 	"var bar=document.getElementById('musBar');"
 	"if(cmd==='play'&&name){bar.hidden=false;"
 	"bar.querySelector('.t').textContent='正在播放：'+name;}"
-	"else{bar.hidden=true;}}"
+	"else{bar.hidden=true;}"
+	"renderMusic();lastFlowSig='';"
+	"if(!document.getElementById('flowView').hidden)renderFlow();}"
 	"function musApply(cmd,name){"
 	"musShow(cmd,name);"
 	"if(!isPC)return;"
@@ -1085,27 +1140,124 @@ static const char *PAGE_HTML =
 	"if(p&&p.catch)p.catch(function(){"
 	"var bar=document.getElementById('musBar');bar.hidden=false;"
 	"bar.querySelector('.t').textContent="
-	"'电脑浏览器拦住了声音：在电脑页面上点一下，再点环节重试';});"
+	"'电脑浏览器拦住了声音：在电脑页面上点一下再试';});"
 	"}else{try{pa.pause();}catch(e){}pa.removeAttribute('src');}}"
+	"function playMusic(nm){"
+	"fetch('/api/music?action=play&n='+encodeURIComponent(nm))"
+	".then(function(r){return r.json()})"
+	".then(function(j){if(j&&j.seq){musSeq=j.seq;musApply('play',nm);}})"
+	".catch(function(){});}"
+	"function stopMusic(){"
+	"fetch('/api/music?action=stop').then(function(r){return r.json()})"
+	".then(function(j){if(j&&j.seq){musSeq=j.seq;musApply('stop','');}})"
+	".catch(function(){});}"
 	"function musTick(){"
 	"api('/api/music?action=status').then(function(r){return r.json()})"
 	".then(function(j){if(!j)return;"
 	"if(j.seq!==musSeq){musSeq=j.seq;musApply(j.cmd,j.name);}})"
 	".catch(function(){});}"
 	"setInterval(musTick,700);"
-	"document.getElementById('musStop').onclick=function(){"
-	"fetch('/api/music?action=stop').then(function(r){return r.json()})"
-	".then(function(j){if(j&&j.seq){musSeq=j.seq;musApply('stop','');}})"
-	".catch(function(){});};"
+	"document.getElementById('musStop').onclick=stopMusic;"
+	"function fmtSize(b){if(!b)return '';return (b/1048576).toFixed(2)+' MB'}"
+	"function renderMusic(){"
+	"var box=document.getElementById('musList');if(!box)return;"
+	"if(!musLib.length){box.innerHTML='<div class=\"empty\">音乐库还是空的'"
+	"+(isPC?'，点右上「＋ 上传」加一首':'')+'</div>';return;}"
+	"var h='';"
+	"musLib.forEach(function(m,i){"
+	"var on=(musCur===m.name);"
+	"h+='<div class=\"mrow\"><div class=\"mn\">'+(on?'♪ ':'')+esc(m.name)"
+	"+'</div>';"
+	"h+='<div class=\"msz\">'+fmtSize(m.size)+'</div>';"
+	"h+='<button class=\"pl\" data-mplay2=\"'+i+'\">'+(on?'停止':'▶ 播放')"
+	"+'</button>';"
+	"if(isPC){h+='<button data-mren=\"'+i+'\">改名</button>';"
+	"h+='<button data-mrm=\"'+i+'\">删除</button>';}"
+	"h+='</div>';});"
+	"box.innerHTML=h;}"
+	"function loadMusic(){return api('/api/music?action=list')"
+	".then(function(r){return r.json()})"
+	".then(function(j){musLib=(j&&j.items)?j.items:[];renderMusic();"
+	"if(flowEditing)renderEditor();})"
+	".catch(function(){musLib=[];renderMusic();})}"
+	"function fixFlowMusic(oldName,newName){"
+	"api('/api/flow').then(function(r){return r.json()}).then(function(j){"
+	"var items=(j&&j.items)?j.items:[];var ch=false;"
+	"items.forEach(function(x){var m=itemMusic(x);"
+	"for(var i=0;i<m.length;i++){if(m[i]===oldName){m[i]=newName;ch=true;}}"
+	"x.m=m;});"
+	"if(!ch)return;"
+	"return fetch('/api/flow',{method:'POST',"
+	"headers:{'Content-Type':'text/plain;charset=UTF-8'},"
+	"body:JSON.stringify({items:items})}).then(function(){loadFlow();});"
+	"}).catch(function(){});}"
+	"document.getElementById('musList').addEventListener('click',function(e){"
+	"var p=e.target.closest('[data-mplay2]');"
+	"if(p){var it=musLib[+p.getAttribute('data-mplay2')];if(!it)return;"
+	"if(musCur===it.name)stopMusic();else playMusic(it.name);return;}"
+	"var rn=e.target.closest('[data-mren]');"
+	"if(rn){var m2=musLib[+rn.getAttribute('data-mren')];if(!m2)return;"
+	"var nn=prompt('改名（要保留扩展名）：',m2.name);"
+	"if(!nn||nn===m2.name)return;"
+	"fetch('/api/music?action=rename&n='+encodeURIComponent(m2.name)"
+	"+'&to='+encodeURIComponent(nn)).then(function(r){return r.json()})"
+	".then(function(j){if(!j||!j.ok){alert('改名失败');return;}"
+	"fixFlowMusic(m2.name,nn);loadMusic();}).catch(function(){});return;}"
+	"var rm=e.target.closest('[data-mrm]');"
+	"if(rm){var m3=musLib[+rm.getAttribute('data-mrm')];if(!m3)return;"
+	"if(!confirm('删除「'+m3.name+'」？流程里引用它的地方会失效'))return;"
+	"fetch('/api/music?action=del&n='+encodeURIComponent(m3.name))"
+	".then(function(r){return r.json()})"
+	".then(function(j){if(!j||!j.ok){alert('删除失败');return;}loadMusic();})"
+	".catch(function(){});}});"
+	"function readAsB64(blob){return new Promise(function(res,rej){"
+	"var rd=new FileReader();rd.onload=function(){"
+	"var s=String(rd.result||'');res(s.slice(s.indexOf(',')+1));};"
+	"rd.onerror=rej;rd.readAsDataURL(blob);});}"
+	"function b64ToBlob(b64,mime){"
+	"var bin=atob(b64),arr=new Uint8Array(bin.length);"
+	"for(var i=0;i<bin.length;i++)arr[i]=bin.charCodeAt(i);"
+	"return new Blob([arr],{type:mime||'application/octet-stream'});}"
+	"document.getElementById('musUp').onclick=function(){"
+	"document.getElementById('musFile').click();};"
 	"document.getElementById('musFile').onchange=function(e){"
 	"var f=e.target.files&&e.target.files[0];if(!f)return;"
-	"var idx=musTarget;var nm=f.name;"
-	"fetch('/api/music?n='+encodeURIComponent(nm),{method:'POST',body:f})"
+	"fetch('/api/music?n='+encodeURIComponent(f.name),{method:'POST',body:f})"
 	".then(function(r){return r.json()})"
-	".then(function(j){if(!j||!j.ok){alert('音乐上传失败');return;}"
-	"if(flowDraft[idx]){flowDraft[idx].a=j.name||nm;renderEditor();}})"
-	".catch(function(){alert('音乐上传失败，确认 OBS 还开着')});"
+	".then(function(j){if(!j||!j.ok){alert('上传失败');return;}loadMusic();})"
+	".catch(function(){alert('上传失败，确认 OBS 还开着')});"
 	"e.target.value='';};"
+	"document.getElementById('musExp').onclick=function(){"
+	"if(!musLib.length){alert('音乐库是空的');return;}"
+	"var jobs=musLib.map(function(m){"
+	"return fetch('/api/music?action=file&n='+encodeURIComponent(m.name))"
+	".then(function(r){return r.blob()})"
+	".then(function(b){return readAsB64(b)})"
+	".then(function(d){return {name:m.name,data:d};});});"
+	"Promise.all(jobs).then(function(arr){"
+	"var out=JSON.stringify({kind:'obs-web-remote-music',version:1,"
+	"items:arr});var bl=new Blob([out],{type:'application/json'});"
+	"var u=URL.createObjectURL(bl);var a=document.createElement('a');"
+	"a.href=u;a.download='obs-music.json';document.body.appendChild(a);"
+	"a.click();setTimeout(function(){if(a.parentNode)"
+	"a.parentNode.removeChild(a);URL.revokeObjectURL(u)},1500);})"
+	".catch(function(){alert('导出失败');});};"
+	"document.getElementById('musImp').onclick=function(){"
+	"document.getElementById('musImpFile').click();};"
+	"document.getElementById('musImpFile').onchange=function(e){"
+	"var f=e.target.files&&e.target.files[0];if(!f)return;"
+	"var rd=new FileReader();rd.onload=function(){"
+	"var arr=[];try{var j=JSON.parse(rd.result);"
+	"arr=(j&&j.items)?j.items:(Array.isArray(j)?j:null);}catch(err){arr=null;}"
+	"if(!arr||!arr.length){alert('这个文件不是音乐库 JSON');return;}"
+	"var chain=Promise.resolve();"
+	"arr.forEach(function(it){chain=chain.then(function(){"
+	"var bl=b64ToBlob(it.data);"
+	"return fetch('/api/music?n='+encodeURIComponent(it.name),"
+	"{method:'POST',body:bl});});});"
+	"chain.then(function(){loadMusic();alert('已导入 '+arr.length+' 首');})"
+	".catch(function(){alert('导入失败');});};"
+	"rd.readAsText(f);e.target.value='';};"
 	"if(isPC){document.addEventListener('pointerdown',function(){"
 	"if(pa.paused&&pa.getAttribute('src')){var p=pa.play();"
 	"if(p&&p.catch)p.catch(function(){});}},{passive:true});}"
@@ -1177,11 +1329,13 @@ static const char *PAGE_HTML =
 	"else x.classList.remove('on');});"
 	"document.getElementById('scenesView').hidden=(t!=='scenes');"
 	"document.getElementById('flowView').hidden=(t!=='flow');"
+	"document.getElementById('musicView').hidden=(t!=='music');"
 	"document.getElementById('pptView').hidden=(t!=='ppt');"
 	"document.getElementById('keybar').hidden=(t==='ppt');"
 	"fabUpdate();"
 	"if(t==='flow'){renderFlow();}"
 	"else if(t==='scenes'){render();}"
+	"else if(t==='music'){renderMusic();loadMusic();}"
 	"else if(t==='ppt'){pptLast=0;pptPoll();}"
 	"}"
 	"Array.prototype.forEach.call(document.querySelectorAll('.tab'),"
@@ -1191,7 +1345,10 @@ static const char *PAGE_HTML =
 	".then(function(j){state=j;render();"
 	"if(!document.getElementById('flowView').hidden)renderFlow();"
 	"}).catch(function(){})}"
-	"syncPptExt();loadFlow();musTick();tick();setInterval(tick,1500);"
+	"syncPptExt();loadFlow();loadMusic();musTick();tick();"
+	"setInterval(tick,1500);"
+	"if(isPhone){document.getElementById('musUp').hidden=true;"
+	"document.getElementById('musImp').hidden=true;}"
 	"</script></body></html>";
 
 static void send_all(SOCKET s, const void *data, size_t len)
@@ -1384,6 +1541,54 @@ static bool read_music_file(const std::string &name, std::string &out)
 		out.append(buf, got);
 	fclose(f);
 	return !out.empty();
+}
+
+/* 音乐库列表：music 目录下所有文件 */
+static std::string list_music_json()
+{
+	std::string pat = music_dir() + "\\*";
+	WIN32_FIND_DATAA fd;
+	HANDLE h = FindFirstFileA(pat.c_str(), &fd);
+	std::string out = "{\"items\":[";
+	bool first = true;
+	if (h != INVALID_HANDLE_VALUE) {
+		do {
+			if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+				continue;
+			std::string n = fd.cFileName;
+			if (n.empty() || n[0] == '.')
+				continue;
+			if (!first)
+				out += ",";
+			first = false;
+			long long sz = ((long long)fd.nFileSizeHigh << 32) |
+				       (long long)fd.nFileSizeLow;
+			out += "{\"name\":\"" + json_escape(n) + "\",\"size\":" +
+			       std::to_string(sz) + "}";
+		} while (FindNextFileA(h, &fd));
+		FindClose(h);
+	}
+	out += "]}";
+	return out;
+}
+
+static bool delete_music_file(const std::string &name)
+{
+	std::string n = sanitize_music_name(name);
+	if (n.empty())
+		return false;
+	return DeleteFileA((music_dir() + "\\" + n).c_str()) != 0;
+}
+
+static bool rename_music_file(const std::string &from, const std::string &to)
+{
+	std::string a = sanitize_music_name(from);
+	std::string b = sanitize_music_name(to);
+	if (a.empty() || b.empty() || b.find('.') == std::string::npos)
+		return false;
+	std::string dir = music_dir();
+	return MoveFileExA((dir + "\\" + a).c_str(), (dir + "\\" + b).c_str(),
+			   MOVEFILE_REPLACE_EXISTING) != 0;
 }
 
 /* ---------------- PPT 远程翻页（调 PowerPoint 的 COM，路线 3b） ----------------
@@ -1676,6 +1881,20 @@ static void handle_client(SOCKET s)
 			std::string j = play_state_json();
 			send_response(s, "application/json; charset=utf-8",
 				      j.data(), j.size());
+		} else if (action == "list") {
+			std::string j = list_music_json();
+			send_response(s, "application/json; charset=utf-8",
+				      j.data(), j.size());
+		} else if (action == "del") {
+			bool ok = delete_music_file(name);
+			std::string j = ok ? "{\"ok\":true}" : "{\"ok\":false}";
+			send_response(s, "application/json; charset=utf-8",
+				      j.data(), j.size());
+		} else if (action == "rename") {
+			bool ok = rename_music_file(name, param("to"));
+			std::string j = ok ? "{\"ok\":true}" : "{\"ok\":false}";
+			send_response(s, "application/json; charset=utf-8",
+				      j.data(), j.size());
 		} else {
 			std::string j = play_state_json();
 			send_response(s, "application/json; charset=utf-8",
@@ -1908,3 +2127,4 @@ void obs_module_unload(void)
 	stop_server();
 	blog(LOG_INFO, "[web-remote] 插件已卸载");
 }
+
