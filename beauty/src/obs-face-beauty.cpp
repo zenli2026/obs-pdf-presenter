@@ -25,7 +25,7 @@
 #include <cstdio>
 #include <string>
 
-#define PLUGIN_VERSION "1.0.9"
+#define PLUGIN_VERSION "1.0.10"
 
 /* 检测用小图尺寸 */
 #define DET_W 320
@@ -146,7 +146,7 @@ float2 zoomAt(float2 uv, float2 c, float2 r, float amt)
 	float2 d = uv - c;
 	float2 n = d / max(r, float2(0.00001, 0.00001));
 	float dist = length(n);
-	float w = 1.0 - smoothstep(0.45, 1.0, dist);
+	float w = 1.0 - smoothstep(0.15, 1.0, dist);
 	return c + d * (1.0 - amt * w);
 }
 
@@ -156,7 +156,7 @@ float2 pinchX(float2 uv, float2 c, float2 r, float amt)
 	float2 d = uv - c;
 	float2 n = d / max(r, float2(0.00001, 0.00001));
 	float dist = length(n);
-	float w = 1.0 - smoothstep(0.40, 1.0, dist);
+	float w = 1.0 - smoothstep(0.15, 1.0, dist);
 	return float2(c.x + d.x * (1.0 + amt * w), uv.y);
 }
 
@@ -166,7 +166,7 @@ float2 pinchY(float2 uv, float2 c, float2 r, float amt)
 	float2 d = uv - c;
 	float2 n = d / max(r, float2(0.00001, 0.00001));
 	float dist = length(n);
-	float w = 1.0 - smoothstep(0.35, 1.0, dist);
+	float w = 1.0 - smoothstep(0.10, 1.0, dist);
 	return float2(uv.x, c.y + d.y * (1.0 + amt * w));
 }
 
@@ -188,13 +188,13 @@ float4 PS(VertOut v) : TARGET
 
 	/* 鼻翼收窄 */
 	if (noseAmt > 0.001)
-		wuv = pinchX(wuv, nose.xy, nose.zw, noseAmt * 0.55);
+		wuv = pinchX(wuv, nose.xy, nose.zw, noseAmt * 0.38);
 
 	/* 嘴宽收窄 + 唇厚变薄 */
 	if (mouthAmt > 0.001)
-		wuv = pinchX(wuv, mouth.xy, mouth.zw, mouthAmt * 0.50);
+		wuv = pinchX(wuv, mouth.xy, mouth.zw, mouthAmt * 0.34);
 	if (lipAmt > 0.001)
-		wuv = pinchY(wuv, mouth.xy, mouth.zw, lipAmt * 0.65);
+		wuv = pinchY(wuv, mouth.xy, mouth.zw, lipAmt * 0.42);
 
 	float3 c = sampleImg(wuv);
 	float3 o = c;
@@ -318,13 +318,10 @@ struct beauty_filter {
 	float mouth_slim;
 	float lip_thin;
 
-	/* 关键点（归一化到画面，已缓动） */
-	float lex, ley;   /* 左眼 */
-	float rex, rey;   /* 右眼 */
-	float nx_, ny_;   /* 鼻尖 */
-	float mlx, mly;   /* 左嘴角 */
-	float mrx, mry;   /* 右嘴角 */
-	float tlex, tley, trex, trey, tnx, tny, tmlx, tmly, tmrx, tmry;
+	/* 五官关键点：存「相对人脸框的偏移」（以框宽/高为单位），
+	   这样镜头带动整个人脸平移时不会引入抖动 */
+	float lm_off[10];  /* 右眼, 左眼, 鼻尖, 右嘴角, 左嘴角 */
+	float lm_toff[10]; /* 目标值 */
 	bool have_lm;
 	bool showbox;
 
@@ -950,16 +947,16 @@ static void do_detect(struct beauty_filter *f, obs_source_t *target,
 			f->face_w = 0.0f;
 			f->have_face = true;
 
-			f->lex = f->tlex = lm[0];
-			f->ley = f->tley = lm[1];
-			f->rex = f->trex = lm[2];
-			f->rey = f->trey = lm[3];
-			f->nx_ = f->tnx = lm[4];
-			f->ny_ = f->tny = lm[5];
-			f->mlx = f->tmlx = lm[6];
-			f->mly = f->tmly = lm[7];
-			f->mrx = f->tmrx = lm[8];
-			f->mry = f->tmry = lm[9];
+			for (int i = 0; i < 5; i++) {
+				float ox = nw > 1e-5f
+						   ? (lm[i * 2 + 0] - ncx) / nw
+						   : 0.0f;
+				float oy = nh > 1e-5f
+						   ? (lm[i * 2 + 1] - ncy) / nh
+						   : 0.0f;
+				f->lm_off[i * 2 + 0] = f->lm_toff[i * 2 + 0] = ox;
+				f->lm_off[i * 2 + 1] = f->lm_toff[i * 2 + 1] = oy;
+			}
 			f->have_lm = true;
 		} else {
 			float a = f->follow;
@@ -968,16 +965,20 @@ static void do_detect(struct beauty_filter *f, obs_source_t *target,
 			f->tfw += (nw - f->tfw) * a;
 			f->tfh += (nh - f->tfh) * a;
 
-			f->tlex += (lm[0] - f->tlex) * a;
-			f->tley += (lm[1] - f->tley) * a;
-			f->trex += (lm[2] - f->trex) * a;
-			f->trey += (lm[3] - f->trey) * a;
-			f->tnx += (lm[4] - f->tnx) * a;
-			f->tny += (lm[5] - f->tny) * a;
-			f->tmlx += (lm[6] - f->tmlx) * a;
-			f->tmly += (lm[7] - f->tmly) * a;
-			f->tmrx += (lm[8] - f->tmrx) * a;
-			f->tmry += (lm[9] - f->tmry) * a;
+			/* 关键点用更慢的跟随，压住逐帧抖动 */
+			float al = a * 0.30f;
+			for (int i = 0; i < 5; i++) {
+				float ox = nw > 1e-5f
+						   ? (lm[i * 2 + 0] - ncx) / nw
+						   : 0.0f;
+				float oy = nh > 1e-5f
+						   ? (lm[i * 2 + 1] - ncy) / nh
+						   : 0.0f;
+				f->lm_toff[i * 2 + 0] +=
+					(ox - f->lm_toff[i * 2 + 0]) * al;
+				f->lm_toff[i * 2 + 1] +=
+					(oy - f->lm_toff[i * 2 + 1]) * al;
+			}
 			f->have_lm = true;
 		}
 		f->target_w = 1.0f;
@@ -1036,16 +1037,17 @@ static void beauty_render(void *data, gs_effect_t *effect)
 		if (f->face_w < 0.002f && f->target_w < 0.01f)
 			f->face_w = 0.0f;
 
-		f->lex += (f->tlex - f->lex) * kf;
-		f->ley += (f->tley - f->ley) * kf;
-		f->rex += (f->trex - f->rex) * kf;
-		f->rey += (f->trey - f->rey) * kf;
-		f->nx_ += (f->tnx - f->nx_) * kf;
-		f->ny_ += (f->tny - f->ny_) * kf;
-		f->mlx += (f->tmlx - f->mlx) * kf;
-		f->mly += (f->tmly - f->mly) * kf;
-		f->mrx += (f->tmrx - f->mrx) * kf;
-		f->mry += (f->tmry - f->mry) * kf;
+		/* 五官偏移：慢跟随 + 死区，只有明显移动才跟，压住抖动 */
+		float kl = 1.0f - expf(-dt / 0.30f);
+		for (int i = 0; i < 10; i++) {
+			float t = f->lm_toff[i];
+			float c = f->lm_off[i];
+			float dz = (i & 1) ? 0.030f : 0.022f;
+			float d = t - c;
+			float m = d < 0.0f ? -d : d;
+			float g = m > dz ? (m - dz) / m : 0.0f;
+			f->lm_off[i] = c + d * g * kl;
+		}
 	}
 
 	disp_build(f);
@@ -1061,20 +1063,33 @@ static void beauty_render(void *data, gs_effect_t *effect)
 	vec4_set(&face, f->cx, f->cy, f->have_face ? f->fw * 0.5f : 0.0f,
 		 f->have_face ? f->fh * 0.5f : 0.0f);
 
-	/* 五官区域：半径按脸的宽度换算，纵向按画面宽高比纠正成圆形 */
+	/* 五官区域：偏移量 × 脸宽/高 + 脸心 = 实际位置；半径按脸宽换算，
+	   纵向乘宽高比纠正成圆形 */
 	const float aspect = (float)bw / (float)bh;
 	const float fwid = f->fw * 0.5f;
 	struct vec4 eye_l, eye_r, nose, mouth;
 	float elas = f->have_lm ? f->face_w : 0.0f;
-	float erx = fwid * 0.42f, ery = fwid * 0.42f * aspect;
-	float nrx = fwid * 0.40f, nry = fwid * 0.52f * aspect;
-	float mrx2 = fwid * 0.62f, mry2 = fwid * 0.55f * aspect;
 
-	vec4_set(&eye_l, f->lex, f->ley, erx, ery);
-	vec4_set(&eye_r, f->rex, f->rey, erx, ery);
-	vec4_set(&nose, f->nx_, f->ny_, nrx, nry);
-	vec4_set(&mouth, (f->mlx + f->mrx) * 0.5f,
-		 (f->mly + f->mry) * 0.5f, mrx2, mry2);
+	float e1x = f->cx + f->lm_off[0] * f->fw;
+	float e1y = f->cy + f->lm_off[1] * f->fh;
+	float e2x = f->cx + f->lm_off[2] * f->fw;
+	float e2y = f->cy + f->lm_off[3] * f->fh;
+	float nsx = f->cx + f->lm_off[4] * f->fw;
+	float nsy = f->cy + f->lm_off[5] * f->fh;
+	float m1x = f->cx + f->lm_off[6] * f->fw;
+	float m1y = f->cy + f->lm_off[7] * f->fh;
+	float m2x = f->cx + f->lm_off[8] * f->fw;
+	float m2y = f->cy + f->lm_off[9] * f->fh;
+
+	float erx = fwid * 0.50f, ery = fwid * 0.50f * aspect;
+	float nrx = fwid * 0.50f, nry = fwid * 0.62f * aspect;
+	float mrx2 = fwid * 0.80f, mry2 = fwid * 0.70f * aspect;
+
+	vec4_set(&eye_l, e1x, e1y, erx, ery);
+	vec4_set(&eye_r, e2x, e2y, erx, ery);
+	vec4_set(&nose, nsx, nsy, nrx, nry);
+	vec4_set(&mouth, (m1x + m2x) * 0.5f, (m1y + m2y) * 0.5f,
+		 mrx2, mry2);
 
 	gs_effect_set_texture(f->p_disp, f->disp_tex);
 	gs_effect_set_float(f->p_slim, f->slim);
