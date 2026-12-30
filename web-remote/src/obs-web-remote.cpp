@@ -25,6 +25,9 @@
 #include <ws2tcpip.h>
 #include <windows.h>
 #include <shellapi.h>
+#include <winhttp.h>
+
+#pragma comment(lib, "winhttp.lib")
 
 #include <atomic>
 #include <cstdio>
@@ -38,7 +41,7 @@
 #include <algorithm>
 
 #define PLUGIN_NAME "obs-web-remote"
-#define PLUGIN_VERSION "1.0.19"
+#define PLUGIN_VERSION "1.0.20"
 
 #define DEFAULT_PORT 8899
 #define THUMB_W 320
@@ -735,6 +738,28 @@ static const char *PAGE_HTML =
 	"height:20px;border-radius:50%;background:#e8eaed;transition:.15s}"
 	".sw.on{background:#2e9e5b}.sw.on:after{left:23px}"
 	".empty{color:#7d838a;font-size:13px;padding:8px 2px}"
+	"#pkWrap{position:fixed;inset:0;background:rgba(0,0,0,.55);z-index:60;"
+	"display:flex;align-items:center;justify-content:center;padding:14px}"
+	"#pkWrap[hidden]{display:none}"
+	"#pkBox{background:#1c1f24;border-radius:14px;width:min(760px,100%);"
+	"max-height:82vh;display:flex;flex-direction:column;padding:14px;"
+	"box-shadow:0 12px 40px rgba(0,0,0,.6)}"
+	"#pkBox .pkTop{display:flex;align-items:center;justify-content:space-between;"
+	"font-size:15px;margin-bottom:10px}"
+	"#pkBox .pkTop span{color:#8b9096;font-size:13px;cursor:pointer}"
+	"#pkBox .pkRow{display:flex;gap:8px;align-items:center;margin-bottom:10px}"
+	"#pkBox input{flex:1;min-width:0;background:#12151a;border:1px solid #2a2f36;"
+	"color:#e8eaed;border-radius:10px;padding:11px 10px;font:inherit;"
+	"font-size:13px}"
+	"#pkBox button{border:0;border-radius:18px;padding:11px 14px;font:inherit;"
+	"font-size:13px;background:#2b3038;color:#e8eaed;flex:none}"
+	"#pkList{flex:1;overflow:auto;min-height:120px;border-top:1px solid #262a30}"
+	"#pkList .pit{display:flex;align-items:center;gap:10px;padding:12px 4px;"
+	"border-bottom:1px solid #262a30;font-size:14px;cursor:pointer}"
+	"#pkList .pit .nm{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;"
+	"white-space:nowrap}"
+	"#pkList .pit .sz{color:#6f757d;font-size:11px;flex:none}"
+	"#pkList .pit.dir .nm{color:#8fb8e0}"
 	"#keybar{position:fixed;left:0;right:0;bottom:0;z-index:30;display:flex;"
 	"gap:10px;padding:10px 12px 12px;background:#121418;"
 	"border-top:1px solid #262a30}"
@@ -819,6 +844,15 @@ static const char *PAGE_HTML =
 	"<input type=\"file\" id=\"musFile\" accept=\"audio/*\" hidden>"
 	"<input type=\"file\" id=\"musImpFile\" accept=\".json,application/json\""
 	" hidden>"
+	"<div id=\"pkWrap\" hidden><div id=\"pkBox\">"
+	"<div class=\"pkTop\"><b>添加本地音乐</b><span id=\"pkClose\">关闭</span></div>"
+	"<div class=\"pkRow\"><button id=\"pkUp\">↑ 上级</button>"
+	"<input id=\"pkDir\" placeholder=\"文件夹路径，或直接粘一条完整文件路径\">"
+	"<button id=\"pkGo\">打开</button></div>"
+	"<div id=\"pkList\"></div>"
+	"<div class=\"pkRow\"><input id=\"pkUrl\" placeholder=\"音频直链 https://...\">"
+	"<button id=\"pkUrlAdd\">添加链接</button></div>"
+	"</div></div>"
 	"<div id=\"sheet\"><h3><b id=\"sheetTitle\">场景</b>"
 	"<span id=\"sheetClose\">关闭</span></h3><div id=\"rows\"></div></div>"
 	"<div id=\"keybar\"><button id=\"kL\">◀ 左<span class=\"lbl\">上一页</span>"
@@ -1209,7 +1243,7 @@ static const char *PAGE_HTML =
 	"h+='<div class=\"mrow\"><div class=\"mn\">'+(on?'♪ ':'')+esc(m.name)"
 	"+'</div>';"
 	"if(m.local){h+='<span class=\"mtag'+(m.ok===false?' bad':'')+'\">'"
-	"+(m.ok===false?'找不到':'本地')+'</span>';}"
+	"+(m.url?'链接':(m.ok===false?'找不到':'本地'))+'</span>';}"
 	"h+='<div class=\"msz\">'+fmtSize(m.size)+'</div>';"
 	"h+='<button class=\"pl\" data-mplay2=\"'+i+'\">'+(on?'停止':'▶ 播放')"
 	"+'</button>';"
@@ -1313,13 +1347,51 @@ static const char *PAGE_HTML =
 	"var dd=('0'+d.getDate()).slice(-2);"
 	"musDl(0,'/api/music?action=pack',"
 	"'obs-web-remote-包-'+d.getFullYear()+m+dd+'.zip');};"
-	"document.getElementById('musAddLocal').onclick=function(){"
-	"var p=prompt('本机音频的完整路径（资源管理器里 Shift+右键 → 复制文件地址）：','');"
-	"if(!p)return;"
-	"fetch('/api/music?action=addlocal&p='+encodeURIComponent(p))"
+	"var pkCur='',pkIts=[];"
+	"function pkShow(on){document.getElementById('pkWrap').hidden=!on;}"
+	"function pkLoad(p){"
+	"fetch('/api/music?action=lsdir&p='+encodeURIComponent(p||''))"
 	".then(function(r){return r.json()})"
-	".then(function(j){if(!j||!j.ok){alert('没找到这个文件，或不是 mp3/m4a/wav/ogg/flac');"
-	"return;}loadMusic();}).catch(function(){alert('添加失败');});};"
+	".then(function(j){if(!j)return;"
+	"if(j.added){pkShow(0);loadMusic();return;}"
+	"pkCur=j.dir||'';pkIts=j.items||[];"
+	"document.getElementById('pkDir').value=pkCur;"
+	"var box=document.getElementById('pkList');"
+	"if(!pkIts.length){box.innerHTML='<div class=\"empty\" "
+	"style=\"padding:12px\">这个文件夹里没有 mp3/m4a/wav/ogg/flac</div>';return;}"
+	"var h='';"
+	"pkIts.forEach(function(it,i){"
+	"h+='<div class=\"pit'+(it.t==='d'?' dir':'')+'\" data-pk=\"'+i+'\">"
+	"<span class=\"nm\">'+(it.t==='d'?'▸ ':'♪ ')+esc(it.n)+'</span>"
+	"<span class=\"sz\">'+(it.t==='f'?fmtSize(it.size):'')+'</span></div>';});"
+	"box.innerHTML=h;}).catch(function(){alert('读取文件夹失败');});}"
+	"document.getElementById('pkClose').onclick=function(){pkShow(0);};"
+	"document.getElementById('pkGo').onclick=function(){"
+	"pkLoad(document.getElementById('pkDir').value.trim());};"
+	"document.getElementById('pkUp').onclick=function(){"
+	"var d=pkCur;while(d.length>1&&(d.slice(-1)==='\\\\'))d=d.slice(0,-1);"
+	"var i=d.lastIndexOf('\\\\');"
+	"if(i<0){pkLoad('');return;}var up=d.slice(0,i);"
+	"if(up.length===2&&up.charAt(1)===':')up=up+'\\\\';"
+	"pkLoad(up);};"
+	"document.getElementById('pkList').addEventListener('click',function(e){"
+	"var it=e.target.closest('[data-pk]');if(!it)return;"
+	"var o=pkIts[+it.getAttribute('data-pk')];if(!o)return;"
+	"if(o.t==='d'){pkLoad(pkCur+(pkCur.slice(-1)==='\\\\'?'':'\\\\')+o.n);return;}"
+	"fetch('/api/music?action=addlocal&p='+encodeURIComponent(o.p))"
+	".then(function(r){return r.json()})"
+	".then(function(j){if(!j||!j.ok){alert('添加失败');return;}pkShow(0);"
+	"loadMusic();}).catch(function(){});});"
+	"document.getElementById('pkUrlAdd').onclick=function(){"
+	"var u=document.getElementById('pkUrl').value.trim();"
+	"if(!u){alert('先把音频直链粘进来');return;}"
+	"fetch('/api/music?action=addurl&p='+encodeURIComponent(u))"
+	".then(function(r){return r.json()})"
+	".then(function(j){if(!j||!j.ok){alert('链接要 http:// 或 https:// 开头');"
+	"return;}document.getElementById('pkUrl').value='';pkShow(0);"
+	"loadMusic();}).catch(function(){});};"
+	"document.getElementById('musAddLocal').onclick=function(){"
+	"pkShow(1);pkLoad('');};"
 	"document.getElementById('musImp').onclick=function(){"
 	"document.getElementById('musImpFile').click();};"
 	"document.getElementById('musImpFile').onchange=function(e){"
@@ -1840,11 +1912,13 @@ static std::string list_music_json()
 		if (!first)
 			out += ",";
 		first = false;
-		long long sz = file_size_of(m.path);
+		bool url = is_url_path(m.path);
+		long long sz = url ? 0 : file_size_of(m.path);
 		out += "{\"name\":\"" + json_escape(m.name) + "\",\"size\":" +
 		       std::to_string(sz) + ",\"vol\":" + std::to_string(m.vol) +
-		       ",\"local\":true,\"p\":\"" + json_escape(m.path) +
-		       "\",\"ok\":" + (sz > 0 ? "true" : "false") + "}";
+		       ",\"local\":true,\"url\":" + (url ? "true" : "false") +
+		       ",\"p\":\"" + json_escape(m.path) + "\",\"ok\":" +
+		       ((url || sz > 0) ? "true" : "false") + "}";
 	}
 	out += "]}";
 	return out;
@@ -2016,6 +2090,226 @@ static std::string add_local_music(const std::string &rawpath,
 	blog(LOG_INFO, "[web-remote] 引用本地音乐：%s -> %s", n.c_str(),
 	     path.c_str());
 	return n;
+}
+
+/* ---------------- 网络链接的音乐（直链 mp3 等） ----------------
+   播放时由插件用 WinHTTP 拉下来再本地转发：这样 <audio> 是同源，
+   手机遥控、Web Audio 音量增益都跟本地文件一样正常。 */
+static bool is_url_path(const std::string &p)
+{
+	return p.size() > 7 && (p.compare(0, 7, "http://") == 0 ||
+				p.compare(0, 8, "https://") == 0);
+}
+
+static bool http_get(const std::string &url, std::string &out, size_t limit)
+{
+	int wlen = MultiByteToWideChar(CP_UTF8, 0, url.c_str(), (int)url.size(),
+				       nullptr, 0);
+	if (wlen <= 0)
+		return false;
+	std::wstring w;
+	w.resize((size_t)wlen);
+	MultiByteToWideChar(CP_UTF8, 0, url.c_str(), (int)url.size(), &w[0],
+			    wlen);
+
+	URL_COMPONENTS uc;
+	ZeroMemory(&uc, sizeof(uc));
+	uc.dwStructSize = sizeof(uc);
+	wchar_t host[256] = {};
+	wchar_t path[2048] = {};
+	uc.lpszHostName = host;
+	uc.dwHostNameLength = 255;
+	uc.lpszUrlPath = path;
+	uc.dwUrlPathLength = 2047;
+	if (!WinHttpCrackUrl(w.c_str(), (DWORD)w.size(), 0, &uc))
+		return false;
+	if (!uc.lpszHostName || !host[0] || !path[0])
+		return false;
+	bool https = uc.nScheme == INTERNET_SCHEME_HTTPS;
+
+	HINTERNET hs = WinHttpOpen(L"obs-web-remote/1.0",
+				   WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+				   WINHTTP_NO_PROXY_NAME,
+				   WINHTTP_NO_PROXY_BYPASS, 0);
+	if (!hs)
+		return false;
+	HINTERNET hc = WinHttpConnect(hs, host, uc.nPort, 0);
+	HINTERNET hr = nullptr;
+	if (hc) {
+		hr = WinHttpOpenRequest(hc, L"GET", path, nullptr,
+					WINHTTP_NO_REFERER,
+					WINHTTP_DEFAULT_ACCEPT_TYPES,
+					https ? WINHTTP_FLAG_SECURE : 0);
+	}
+	bool ok = false;
+	if (hr &&
+	    WinHttpSendRequest(hr, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
+			       WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
+	    WinHttpReceiveResponse(hr, nullptr)) {
+		DWORD code = 0;
+		DWORD cl = sizeof(code);
+		WinHttpQueryHeaders(hr,
+				    WINHTTP_QUERY_STATUS_CODE |
+					    WINHTTP_QUERY_FLAG_NUMBER,
+				    WINHTTP_HEADER_NAME_BY_INDEX, &code, &cl,
+				    WINHTTP_NO_HEADER_INDEX);
+		if (code == 200) {
+			ok = true;
+			for (;;) {
+				DWORD avail = 0;
+				if (!WinHttpQueryDataAvailable(hr, &avail) ||
+				    avail == 0)
+					break;
+				std::string buf;
+				buf.resize(avail);
+				DWORD got = 0;
+				if (!WinHttpReadData(hr, &buf[0], avail, &got) ||
+				    got == 0)
+					break;
+				out.append(buf.data(), got);
+				if (out.size() > limit) {
+					ok = false;
+					break;
+				}
+			}
+			if (out.empty())
+				ok = false;
+		}
+	}
+	if (hr)
+		WinHttpCloseHandle(hr);
+	if (hc)
+		WinHttpCloseHandle(hc);
+	WinHttpCloseHandle(hs);
+	if (!ok)
+		out.clear();
+	return ok;
+}
+
+static std::string add_local_url(const std::string &rawurl)
+{
+	std::string u = rawurl;
+	while (!u.empty() && (u.front() == '"' || u.front() == ' '))
+		u.erase(u.begin());
+	while (!u.empty() && (u.back() == '"' || u.back() == ' ' ||
+			      u.back() == '\r' || u.back() == '\n'))
+		u.pop_back();
+	if (!is_url_path(u))
+		return "";
+	/* 名字取链接最后一段 */
+	std::string fname = u;
+	size_t q = fname.find('?');
+	if (q != std::string::npos)
+		fname = fname.substr(0, q);
+	size_t sl = fname.find_last_of('/');
+	if (sl != std::string::npos)
+		fname = fname.substr(sl + 1);
+	if (fname.empty())
+		fname = "链接音乐";
+	std::string n = sanitize_music_name(fname);
+	if (n.empty())
+		return "";
+
+	auto db = read_local_db();
+	auto exists = [&](const std::string &t) {
+		for (auto &m : db)
+			if (m.name == t)
+				return true;
+		return GetFileAttributesA((music_dir() + "\\" + t).c_str()) !=
+		       INVALID_FILE_ATTRIBUTES;
+	};
+	if (exists(n)) {
+		std::string stem = n, ext;
+		size_t dot = n.find_last_of('.');
+		if (dot != std::string::npos) {
+			stem = n.substr(0, dot);
+			ext = n.substr(dot);
+		}
+		for (int k = 2; k < 999; k++) {
+			std::string t = stem + " (" + std::to_string(k) + ")" + ext;
+			if (!exists(t)) {
+				n = t;
+				break;
+			}
+		}
+	}
+	local_music m;
+	m.name = n;
+	m.path = u;
+	m.vol = 100;
+	db.push_back(m);
+	if (!write_local_db(db))
+		return "";
+	blog(LOG_INFO, "[web-remote] 添加网络音乐：%s -> %s", n.c_str(), u.c_str());
+	return n;
+}
+
+/* ---------------- 目录浏览（点选本地音乐，不用手打路径） ---------------- */
+static std::string list_dir_json(const std::string &raw)
+{
+	std::string d = raw;
+	while (!d.empty() && (d.front() == '"' || d.front() == ' '))
+		d.erase(d.begin());
+	while (!d.empty() && (d.front() == '"' || d.front() == ' '))
+		d.erase(d.begin());
+	while (!d.empty() && (d.back() == '"' || d.back() == ' ' ||
+			      d.back() == '\r' || d.back() == '\n'))
+		d.pop_back();
+	if (d.empty()) {
+		const char *up = getenv("USERPROFILE");
+		std::string base = up ? std::string(up) : std::string("C:\\");
+		if (GetFileAttributesA((base + "\\Music").c_str()) !=
+		    INVALID_FILE_ATTRIBUTES)
+			d = base + "\\Music";
+		else
+			d = base;
+	}
+	/* 传进来就是一个文件：直接当选中处理 */
+	DWORD attr = GetFileAttributesA(d.c_str());
+	if (attr != INVALID_FILE_ATTRIBUTES &&
+	    !(attr & FILE_ATTRIBUTE_DIRECTORY)) {
+		size_t s1 = d.find_last_of('\\');
+		std::string dir = s1 == std::string::npos ? d : d.substr(0, s1);
+		std::string added = add_local_music(d, "");
+		return "{\"dir\":\"" + json_escape(dir) + "\",\"added\":\"" +
+		       json_escape(added) + "\",\"items\":[]}";
+	}
+
+	std::string pat = d;
+	if (!pat.empty() && pat.back() != '\\')
+		pat += "\\";
+	std::string out = "{\"dir\":\"" + json_escape(d) + "\",\"items\":[";
+	bool first = true;
+	WIN32_FIND_DATAA fd;
+	HANDLE h = FindFirstFileA((pat + "*").c_str(), &fd);
+	if (h != INVALID_HANDLE_VALUE) {
+		do {
+			std::string n = fd.cFileName;
+			if (n.empty() || n == "." || n == "..")
+				continue;
+			if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+				if (!first)
+					out += ",";
+				first = false;
+				out += "{\"t\":\"d\",\"n\":\"" + json_escape(n) +
+				       "\"}";
+				continue;
+			}
+			if (music_content_type(n) == "application/octet-stream")
+				continue;
+			if (!first)
+				out += ",";
+			first = false;
+			long long sz = ((long long)fd.nFileSizeHigh << 32) |
+				       (long long)fd.nFileSizeLow;
+			out += "{\"t\":\"f\",\"n\":\"" + json_escape(n) +
+			       "\",\"p\":\"" + json_escape(pat + n) +
+			       "\",\"size\":" + std::to_string(sz) + "}";
+		} while (FindNextFileA(h, &fd));
+		FindClose(h);
+	}
+	out += "]}";
+	return out;
 }
 
 /* ---------------- 音乐导出（清单 / 含音频 / 文件包） ---------------- */
@@ -2196,8 +2490,11 @@ static std::string music_pack_zip()
 		} while (FindNextFileA(h, &fd));
 		FindClose(h);
 	}
-	for (auto &m : read_local_db())
+	for (auto &m : read_local_db()) {
+		if (is_url_path(m.path))
+			continue; /* 链接的音频不进包，文件包里留的是路径清单 */
 		fs.push_back({"local/" + m.name, m.path});
+	}
 	return make_zip(fs);
 }
 
@@ -2496,12 +2793,33 @@ static void handle_client(SOCKET s)
 							  json_escape(n) + "\"}";
 			send_response(s, "application/json; charset=utf-8",
 				      j.data(), j.size());
+		} else if (action == "addurl") {
+			std::string n = add_local_url(param("p"));
+			std::string j = n.empty()
+						? "{\"ok\":false}"
+						: "{\"ok\":true,\"name\":\"" +
+							  json_escape(n) + "\"}";
+			send_response(s, "application/json; charset=utf-8",
+				      j.data(), j.size());
+		} else if (action == "lsdir") {
+			std::string j = list_dir_json(param("p"));
+			send_response(s, "application/json; charset=utf-8",
+				      j.data(), j.size());
 		} else if (action == "localfile") {
 			std::string p = local_path_of(name);
 			std::string data;
-			if (!p.empty() &&
-			    read_any_file(p, data, 400u * 1024u * 1024u)) {
-				std::string ct = music_content_type(p);
+			bool got = false;
+			if (is_url_path(p))
+				got = http_get(p, data, 200u * 1024u * 1024u);
+			else if (!p.empty())
+				got = read_any_file(p, data,
+						    400u * 1024u * 1024u);
+			if (got) {
+				std::string ctname = p;
+				size_t q = ctname.find('?');
+				if (q != std::string::npos)
+					ctname = ctname.substr(0, q);
+				std::string ct = music_content_type(ctname);
 				send_response(s, ct.c_str(), data.data(),
 					      data.size());
 			} else {
