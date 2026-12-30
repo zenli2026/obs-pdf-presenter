@@ -41,7 +41,7 @@
 #include <algorithm>
 
 #define PLUGIN_NAME "obs-web-remote"
-#define PLUGIN_VERSION "1.0.30"
+#define PLUGIN_VERSION "1.0.31"
 
 #define DEFAULT_PORT 8899
 #define THUMB_W 320
@@ -546,6 +546,40 @@ static std::string send_arrow_action(int dir)
 	return how;
 }
 
+/* 内置演示源复位：触发名字里带 restart/replay/reset/first 的热键
+ * （比如 obs-pdf-presenter 的「重新播放」就是回到第一页） */
+static bool hk_reset_cb(void *data, obs_hotkey_id id, obs_hotkey_t *hk)
+{
+	std::vector<obs_hotkey_id> *v = (std::vector<obs_hotkey_id> *)data;
+	const char *nm = obs_hotkey_get_name(hk);
+	if (!nm)
+		return true;
+	std::string n = nm;
+	if (n.find(".restart") != std::string::npos ||
+	    n.find(".replay") != std::string::npos ||
+	    n.find(".reset") != std::string::npos ||
+	    n.find(".first") != std::string::npos)
+		v->push_back(id);
+	return true;
+}
+
+static std::string send_internal_reset()
+{
+	std::string how = "none";
+	run_ui([&]() {
+		std::vector<obs_hotkey_id> ids;
+		obs_enum_hotkeys(hk_reset_cb, &ids);
+		if (ids.empty())
+			return;
+		for (obs_hotkey_id id : ids) {
+			obs_hotkey_trigger_routed_callback(id, true);
+			obs_hotkey_trigger_routed_callback(id, false);
+		}
+		how = "hotkey";
+	});
+	return how;
+}
+
 /* ============================ HTTP 服务 ============================ */
 
 static std::string build_state_json()
@@ -651,6 +685,7 @@ static const char *PAGE_HTML =
 	"#musList .mtag.bad{background:#3a2b2b;color:#e08b8b}"
 	"#musToolbar button{border:0;border-radius:20px;padding:8px 12px;"
 	"font:inherit;font-size:12px;background:#212429;color:#e8eaed;flex:none}"
+	"#musToolbar button.on{background:#2d4536;color:#a8f0bd}"
 	"#musList .mrow{display:flex;align-items:center;gap:8px;flex-wrap:wrap;"
 	"background:#212429;border-radius:12px;padding:12px;margin-bottom:10px}"
 	"#musList .mrow .mn{flex:1 1 auto;min-width:0;overflow:hidden;"
@@ -666,12 +701,43 @@ static const char *PAGE_HTML =
 	"accent-color:#8fd18f}"
 	"#musList .mrow .mvol b{flex:none;font-size:12px;color:#8fd18f;"
 	"min-width:40px;text-align:right}"
+	/* 方块视图：PC 自动多列，手机一行三个 */
+	"#musList.mgrid{display:grid;gap:10px;"
+	"grid-template-columns:repeat(auto-fill,minmax(230px,1fr))}"
+	"#musList .gitem{background:#212429;border-radius:12px;padding:10px;"
+	"display:flex;flex-direction:column;gap:6px;min-width:0}"
+	"#musList .gitem .mn{font-size:14px;overflow:hidden;text-overflow:ellipsis;"
+	"white-space:nowrap}"
+	"#musList .gitem .mtag{align-self:flex-start;font-size:11px;padding:2px 7px;"
+	"border-radius:10px;background:#2b3a2b;color:#8fd18f}"
+	"#musList .gitem .mtag.bad{background:#3a2b2b;color:#e08b8b}"
+	"#musList .gitem button{border:0;border-radius:14px;padding:10px 8px;"
+	"font:inherit;font-size:13px;font-weight:600;background:#262a30;"
+	"color:#8fd18f;min-height:40px}"
+	"#musList .gitem button.pl.on{background:#2d4536;color:#a8f0bd}"
+	"#musList .gitem .mvol{display:flex;align-items:center;gap:4px;"
+	"font-size:11px;color:#8b9096}"
+	"#musList .gitem .mvol input{flex:1;min-width:0;height:26px;"
+	"accent-color:#8fd18f}"
+	"#musList .gitem .mvol b{flex:none;font-size:11px;color:#8fd18f}"
+	"@media(max-width:640px){#musList.mgrid{grid-template-columns:"
+	"repeat(3,minmax(0,1fr));gap:6px}"
+	"#musList .gitem{padding:7px;gap:4px}"
+	"#musList .gitem .mn{font-size:12px}"
+	"#musList .gitem button{padding:8px 4px;font-size:11px;min-height:34px}"
+	"#musList .gitem .mvol{font-size:10px}}"
 	".seg .mlist{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}"
 	".seg .mpill{border:0;border-radius:16px;padding:12px 16px;font:inherit;"
 	"font-size:14px;font-weight:600;background:#262a30;color:#8fd18f;"
 	"min-height:44px;display:inline-flex;align-items:center;max-width:100%;"
 	"overflow:hidden;text-overflow:ellipsis;white-space:nowrap}"
 	".seg .mpill:active{transform:scale(.97);background:#33383f}"
+	".seg .mpill.playing{background:#2d4536;color:#a8f0bd;"
+	"box-shadow:0 0 0 1px #3f6a4a inset}"
+	".seg .mpill.off{background:#1c1f24;color:#8b9096;font-weight:400;"
+	"border:1px dashed #33383f}"
+	".seg .mpill.off.playing{color:#a8f0bd;border-color:#3f6a4a;"
+	"background:#243128}"
 	"#flowRows .mchip{display:flex;align-items:center;gap:4px;"
 	"background:#262a30;border-radius:16px;padding:6px 6px 6px 12px;"
 	"font-size:13px;color:#8fd18f;max-width:100%;min-width:0;min-height:34px}"
@@ -794,6 +860,10 @@ static const char *PAGE_HTML =
 	"transform:scale(.98)}"
 	"#pptPad .ar{font-size:46px;line-height:1;font-weight:400}"
 	"#pptPad button:disabled{opacity:.5}"
+	"#pptReset{display:block;margin:14px auto 0;border:0;border-radius:24px;"
+	"padding:14px 26px;font:inherit;font-size:15px;font-weight:600;"
+	"background:#212429;color:#9aa0a6;min-height:52px}"
+	"#pptReset:active{background:#3a3f46}"
 	"#pptHint{text-align:center;font-size:12px;color:#6f757d;margin-top:16px;"
 	"line-height:1.8}"
 	"#pptTop{display:none}"
@@ -817,7 +887,7 @@ static const char *PAGE_HTML =
 	"<div class=\"tabs\"><button class=\"tab on\" data-tab=\"scenes\">场景</button>"
 	"<button class=\"tab\" data-tab=\"flow\">流程</button>"
 	"<button class=\"tab\" data-tab=\"music\">音乐</button>"
-	"<button class=\"tab\" data-tab=\"ppt\">PPT</button></div>"
+	"<button class=\"tab\" data-tab=\"ppt\">PPT 摇控</button></div>"
 	"<div id=\"musBar\" hidden><span>♪</span><span class=\"t\"></span>"
 	"<button id=\"musStop\">停止</button></div>"
 	"<div id=\"scenesView\"><div id=\"grid\"></div></div>"
@@ -826,6 +896,8 @@ static const char *PAGE_HTML =
 	"<button id=\"musUp\">＋ 上传</button>"
 	"<button id=\"musAddLocal\">＋ 本机文件</button>"
 	"<button id=\"musAddUrl\">＋ 链接</button>"
+	"<button id=\"musView\">方块</button>"
+	"<button id=\"musEdit\">编辑</button>"
 	"<button id=\"musExp\">导出清单</button>"
 	"<button id=\"musPack\">导出文件包</button>"
 	"<button id=\"musImp\">导入</button></div>"
@@ -848,6 +920,7 @@ static const char *PAGE_HTML =
 	"<div id=\"pptPad\">"
 	"<button id=\"pptPrev\"><span class=\"ar\">◀</span>上一页</button>"
 	"<button id=\"pptNext\"><span class=\"ar\">▶</span>下一页</button></div>"
+	"<button id=\"pptReset\">⟲ 复位到第一页</button>"
 	"<div id=\"pptHint\">电脑上用 PowerPoint 打开文稿并按 F5 进入放映，"
 	"这里就能直接遥控翻页<br>不抢窗口焦点，OBS 画面切走也照样能用</div>"
 	"</div>"
@@ -984,6 +1057,7 @@ static const char *PAGE_HTML =
 	"document.getElementById('kR').onclick=function(){"
 	"pptGo('next',this);};"
 	"var flow={items:[]},flowEditing=false,flowDraft=[],lastFlowSig='';"
+	"var flowOpen=-1;"
 	"var flowActive=-1;"
 	"try{flowActive=parseInt(localStorage.getItem('obsFlowActive')||'-1',10);"
 	"if(isNaN(flowActive))flowActive=-1;"
@@ -1037,9 +1111,17 @@ static const char *PAGE_HTML =
 	"+(live?' ● 输出中':'')+'</div>'):'<div class=\"sc\">未关联场景</div>';"
 	"var ms=itemMusic(it);"
 	"if(ms.length){h+='<div class=\"mlist\">';"
-	"ms.forEach(function(mn,k){h+='<button class=\"mpill\" data-mplay=\"'+i+':'"
+	"var anyPlay=false;ms.forEach(function(mn){if(mn===musCur)anyPlay=true;});"
+	/* 只有点开这个环节才出可点的音乐按钮，避免手滑直接播出去 */
+	"if(i===flowOpen){"
+	"ms.forEach(function(mn,k){h+='<button class=\"mpill'"
+	"+(mn===musCur?' playing':'')+'\" data-mplay=\"'+i+':'"
 	"+k+'\" title=\"点一下在电脑上播放\">'+(mn===musCur?'♪ 停止 ':'▶ ')"
 	"+esc(mn)+'</button>'});"
+	"}else{h+='<button class=\"mpill off'+(anyPlay?' playing':'')+'\" "
+	"data-mopen=\"'+i+'\">♪ '+esc(ms[anyPlay?ms.indexOf(musCur):0])"
+	"+(ms.length>1?' 等 '+ms.length+' 首':'')"
+	"+(anyPlay?' · 播放中':'')+'</button>';}"
 	"h+='</div>';}"
 	"h+='</div></div>';"
 	"});"
@@ -1049,6 +1131,9 @@ static const char *PAGE_HTML =
 	"if(ly1!==ly0)window.scrollBy(0,ly1-ly0);"
 	"}"
 	"document.getElementById('flowList').addEventListener('click',function(e){"
+	"var mo=e.target.closest('[data-mopen]');"
+	"if(mo){flowOpen=+mo.getAttribute('data-mopen');"
+	"lastFlowSig='';renderFlow();return;}"
 	"var mp=e.target.closest('[data-mplay]');"
 	"if(mp){var pk=mp.getAttribute('data-mplay').split(':');"
 	"var mIt=(flow.items||[])[+pk[0]];if(!mIt)return;"
@@ -1059,6 +1144,7 @@ static const char *PAGE_HTML =
 	"var it=(flow.items||[])[idx];if(!it)return;"
 	"if(!it.s){alert('这个环节还没关联场景');return;}"
 	"flowActive=idx;saveActive();updateFlowLive();"
+	"if(flowOpen!==idx){flowOpen=idx;lastFlowSig='';renderFlow();}"
 	/* 同样先本地点亮，再发指令；不重画流程，页面不跳 */
 	"if(state){state.scenes.forEach(function(x){x.current=(x.name===it.s)});"
 	"state.current=it.s;}"
@@ -1197,6 +1283,8 @@ static const char *PAGE_HTML =
 	"rd.readAsText(f);e.target.value='';};"
 	"var pa=document.getElementById('pa');"
 	"var musSeq=0,musVSeq=-1,musLib=[],musCur='';"
+	"var musGrid=false,musEditMode=false;"
+	"try{musGrid=localStorage.getItem('obsMusGrid')==='1'}catch(e){}";
 	"function musEntry(n){for(var i=0;i<musLib.length;i++){"
 	"if(musLib[i].name===n)return musLib[i];}return null;}"
 	"var blobCur='';"
@@ -1237,14 +1325,22 @@ static const char *PAGE_HTML =
 	"function itemMusic(it){"
 	"var m=it.m;if(!m){m=it.a?[it.a]:[];it.m=m;}return m;}"
 	"function syncMusicPills(){"
-	/* 只改流程里那几个音乐按钮的字，不重画整个流程列表，页面就不会跳 */
+	/* 只改流程里那几个音乐按钮的字和颜色，不重画整个流程列表，页面就不会跳 */
 	"var items=(flow&&flow.items)||[];"
 	"Array.prototype.forEach.call("
 	"document.querySelectorAll('#flowList [data-mplay]'),function(b){"
 	"var pk=(b.getAttribute('data-mplay')||'').split(':');"
 	"var it=items[+pk[0]];if(!it)return;"
 	"var nm=itemMusic(it)[+pk[1]];if(!nm)return;"
-	"b.textContent=(nm===musCur?'♪ 停止 ':'▶ ')+nm;});}"
+	"var on=(nm===musCur);"
+	"if(on)b.classList.add('playing');else b.classList.remove('playing');"
+	"b.textContent=(on?'♪ 停止 ':'▶ ')+nm;});"
+	"Array.prototype.forEach.call("
+	"document.querySelectorAll('#flowList [data-mopen]'),function(b){"
+	"var it=items[+b.getAttribute('data-mopen')];if(!it)return;"
+	"var ms=itemMusic(it);var on=false;"
+	"for(var k=0;k<ms.length;k++){if(ms[k]===musCur)on=true;}"
+	"if(on)b.classList.add('playing');else b.classList.remove('playing');});}"
 	"function musShow(cmd,name){"
 	"musCur=cmd==='play'?name:'';"
 	"var bar=document.getElementById('musBar');"
@@ -1307,6 +1403,12 @@ static const char *PAGE_HTML =
 	"if(j.vseq!=null&&j.vseq!==musVSeq){musVSeq=j.vseq;"
 	"if(isPC&&musCur)setVolPct(j.vol);}}"
 	"document.getElementById('musStop').onclick=stopMusic;"
+	"document.getElementById('musView').onclick=function(){"
+	"musGrid=!musGrid;"
+	"try{localStorage.setItem('obsMusGrid',musGrid?'1':'0')}catch(e){}"
+	"renderMusic();};"
+	"document.getElementById('musEdit').onclick=function(){"
+	"musEditMode=!musEditMode;renderMusic();};"
 	"document.getElementById('musAddUrl').onclick=function(){"
 	"var u=prompt('音频直链（http / https，mp3 等）：','');if(!u)return;"
 	"fetch('/api/music?action=addurl&p='+encodeURIComponent(u.trim()))"
@@ -1316,24 +1418,44 @@ static const char *PAGE_HTML =
 	"function fmtSize(b){if(!b)return '';return (b/1048576).toFixed(2)+' MB'}"
 	"function renderMusic(){"
 	"var box=document.getElementById('musList');if(!box)return;"
+	"if(musGrid)box.classList.add('mgrid');else box.classList.remove('mgrid');"
+	"var vbtn=document.getElementById('musView');"
+	"if(vbtn)vbtn.textContent=musGrid?'列表':'方块';"
+	"var ebtn=document.getElementById('musEdit');"
+	"if(ebtn){ebtn.textContent=musEditMode?'完成':'编辑';"
+	"ebtn.classList[musEditMode?'add':'remove']('on');}"
 	"if(!musLib.length){box.innerHTML='<div class=\"empty\">音乐库还是空的'"
-	"+(isPC?'，点右上「＋ 上传」加一首':'')+'</div>';return;}"
+	"+(isPC?'，点上方「＋ 上传」加一首':'')+'</div>';return;}"
 	"var h='';"
 	"musLib.forEach(function(m,i){"
 	"var on=(musCur===m.name);"
 	"var vv=(m.vol==null?100:m.vol);"
-	"h+='<div class=\"mrow\"><div class=\"mn\">'+(on?'♪ ':'')+esc(m.name)"
-	"+'</div>';"
-	"if(m.local){h+='<span class=\"mtag'+(m.ok===false?' bad':'')+'\">'"
+	"var tag='';"
+	"if(m.local){tag='<span class=\"mtag'+(m.ok===false?' bad':'')+'\">'"
 	"+(m.url?'链接':(m.fs?'本机':(m.ok===false?'找不到':'本地')))+'</span>';}"
+	"var editBtns=(isPC&&musEditMode)?"
+	"('<button data-mren=\"'+i+'\">改名</button>'"
+	"+'<button data-mrm=\"'+i+'\">'+(m.local?'移除':'删除')+'</button>'):'';"
+	"if(musGrid){"
+	"h+='<div class=\"gitem\"><div class=\"mn\">'+(on?'♪ ':'')+esc(m.name)"
+	"+'</div>'+tag;"
+	"h+='<button class=\"pl'+(on?' on':'')+'\" data-mplay2=\"'+i+'\">'"
+	"+(on?'■ 停止':'▶ 播放')+'</button>';"
+	"h+=editBtns;"
+	"h+='<div class=\"mvol\"><input type=\"range\" min=\"0\" max=\"200\""
+	" step=\"5\" value=\"'+vv+'\" data-mvol=\"'+i+'\"><b>'+vv+'%</b></div>';"
+	"h+='</div>';"
+	"}else{"
+	"h+='<div class=\"mrow\"><div class=\"mn\">'+(on?'♪ ':'')+esc(m.name)"
+	"+'</div>'+tag;"
 	"h+='<div class=\"msz\">'+fmtSize(m.size)+'</div>';"
 	"h+='<button class=\"pl\" data-mplay2=\"'+i+'\">'+(on?'停止':'▶ 播放')"
 	"+'</button>';"
-	"if(isPC){h+='<button data-mren=\"'+i+'\">改名</button>';"
-	"h+='<button data-mrm=\"'+i+'\">'+(m.local?'移除':'删除')+'</button>';}"
+	"h+=editBtns;"
 	"h+='<div class=\"mvol\">音量 <input type=\"range\" min=\"0\" max=\"200\""
 	" step=\"5\" value=\"'+vv+'\" data-mvol=\"'+i+'\"><b>'+vv+'%</b></div>';"
-	"h+='</div>';});"
+	"h+='</div>';}"
+	"});"
 	"box.innerHTML=h;}"
 	"function loadMusic(){return api('/api/music?action=list')"
 	".then(function(r){return r.json()})"
@@ -1560,12 +1682,19 @@ static const char *PAGE_HTML =
 	"h.requestPermission({mode:'read'}).catch(function(){});});});"
 	"}, {passive:true});}"
 	"function pptShow(j){"
+	"pptPage=(j&&j.ok)?(j.page||0):0;"
+	"pptTotal=(j&&j.ok)?(j.total||0):0;"
 	"var s=document.getElementById('pptState');"
 	"if(typeof pptExt!=='undefined'&&!pptExt){"
 	"s.innerHTML='控制中：<b>OBS 内置</b> 演示源';return;}"
 	"if(j&&j.ok){s.innerHTML='第 <b>'+(j.page||0)+'</b> / 共 '"
 	"+((j.total||0))+' 页';}"
-	"else{s.innerHTML='<b>未在放映</b>';}}"
+	"else{s.innerHTML='<b>未在放映</b>';}"
+	/* 到最后一页就把「下一页」锁住，PowerPoint 再按会直接退出放映 */
+	"var nb=document.getElementById('pptNext');"
+	"if(nb){var lastP=(pptExt&&pptTotal>0&&pptPage>=pptTotal);"
+	"nb.disabled=lastP;}}"
+	"var pptPage=0,pptTotal=0;"
 	"var pptBusy=false,pptLast=0;"
 	"function pptCall(act,btn){"
 	"if(pptBusy)return;pptBusy=true;"
@@ -1580,7 +1709,12 @@ static const char *PAGE_HTML =
 	"document.getElementById('pptPrev').onclick=function(){"
 	"pptGo('prev',this);};"
 	"document.getElementById('pptNext').onclick=function(){"
+	"if(pptExt&&pptTotal>0&&pptPage>=pptTotal){"
+	"alert('已经是最后一页了，再按会直接退出放映');return;}"
 	"pptGo('next',this);};"
+	"document.getElementById('pptReset').onclick=function(){"
+	"if(!confirm('确认要复位到第一页吗？'))return;"
+	"if(pptExt){pptCall('first',this);}else{keyPress('reset',this);}};"
 	"function pptPoll(){"
 	"if(document.getElementById('pptView').hidden)return;"
 	"if(!pptExt){pptShow(null);return;}"
@@ -1651,7 +1785,8 @@ static const char *PAGE_HTML =
 	"}).catch(function(){})}"
 	"syncPptExt();loadFlow();loadMusic();tick();"
 	"setInterval(tick,1200);"
-	"if(isPhone){['musUp','musImp','musAddLocal','musAddUrl','musExp','musPack']"
+	"if(isPhone){['musUp','musImp','musAddLocal','musAddUrl','musExp','musPack',"
+	"'musEdit']"
 	".forEach(function(id){var e=document.getElementById(id);"
 	"if(e)e.hidden=true;});}"
 	"</script></body></html>";
@@ -3169,6 +3304,8 @@ static void handle_client(SOCKET s)
 			how = send_arrow_action(0);
 		else if (k == "right" || k == "next")
 			how = send_arrow_action(1);
+		else if (k == "reset")
+			how = send_internal_reset();
 		std::string j = "{\"ok\":" +
 				std::string(how == "none" ? "false" : "true") +
 				",\"via\":\"" + how + "\"}";
