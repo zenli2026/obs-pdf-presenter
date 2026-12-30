@@ -38,7 +38,7 @@
 #include <algorithm>
 
 #define PLUGIN_NAME "obs-web-remote"
-#define PLUGIN_VERSION "1.0.8"
+#define PLUGIN_VERSION "1.0.9"
 
 #define DEFAULT_PORT 8899
 #define THUMB_W 320
@@ -682,13 +682,28 @@ static const char *PAGE_HTML =
 	"transform:scale(.97)}"
 	"#keybar .lbl{font-size:11px;color:#6f757d;display:block;"
 	"font-weight:400;margin-top:1px}"
+	"#pptView{padding:4px 0 6px}"
+	"#pptState{text-align:center;font-size:15px;color:#9aa0a6;margin:2px 0 16px}"
+	"#pptState b{color:#ffb4b4;font-size:30px;font-variant-numeric:tabular-nums}"
+	"#pptPad{display:flex;gap:14px}"
+	"#pptPad button{flex:1;min-height:170px;border:0;border-radius:18px;"
+	"background:#212429;color:#e8eaed;font:inherit;font-size:26px;"
+	"font-weight:700;display:flex;flex-direction:column;align-items:center;"
+	"justify-content:center;gap:8px;transition:.1s}"
+	"#pptPad button:active,#pptPad button.hit{background:#3a3f46;"
+	"transform:scale(.98)}"
+	"#pptPad .ar{font-size:46px;line-height:1;font-weight:400}"
+	"#pptPad button:disabled{opacity:.5}"
+	"#pptHint{text-align:center;font-size:12px;color:#6f757d;margin-top:16px;"
+	"line-height:1.8}"
 	"</style></head><body>"
 	"<header><div id=\"cur\">当前输出：<b>--</b></div>"
 	"<label id=\"tgl\"><input type=\"checkbox\" id=\"thumb\">缩略图</label>"
 	"<button id=\"rt\" disabled>刷新</button>"
 	"</header>"
 	"<div class=\"tabs\"><button class=\"tab on\" data-tab=\"scenes\">场景</button>"
-	"<button class=\"tab\" data-tab=\"flow\">流程</button></div>"
+	"<button class=\"tab\" data-tab=\"flow\">流程</button>"
+	"<button class=\"tab\" data-tab=\"ppt\">PPT</button></div>"
 	"<div id=\"scenesView\"><div id=\"grid\"></div></div>"
 	"<div id=\"flowView\" hidden>"
 	"<div id=\"flowBar\"><span id=\"flowTitle\"></span>"
@@ -702,6 +717,14 @@ static const char *PAGE_HTML =
 	"<button id=\"flowImport\">导入 JSON</button>"
 	"<input type=\"file\" id=\"flowFile\" accept=\".json,application/json\" hidden>"
 	"</div></div></div>"
+	"<div id=\"pptView\" hidden>"
+	"<div id=\"pptState\">PPT 状态读取中…</div>"
+	"<div id=\"pptPad\">"
+	"<button id=\"pptPrev\"><span class=\"ar\">◀</span>上一页</button>"
+	"<button id=\"pptNext\"><span class=\"ar\">▶</span>下一页</button></div>"
+	"<div id=\"pptHint\">电脑上用 PowerPoint 打开文稿并按 F5 进入放映，"
+	"这里就能直接遥控翻页<br>不抢窗口焦点，OBS 画面切走也照样能用</div>"
+	"</div>"
 	"<div id=\"sheet\"><h3><b id=\"sheetTitle\">场景</b>"
 	"<span id=\"sheetClose\">关闭</span></h3><div id=\"rows\"></div></div>"
 	"<div id=\"keybar\"><button id=\"kL\">◀ 左<span class=\"lbl\">上一页</span>"
@@ -980,13 +1003,41 @@ static const char *PAGE_HTML =
 	"flowActive=-1;saveActive();"
 	"renderEditor();}catch(err){alert('这个文件不是有效的流程 JSON')}};"
 	"rd.readAsText(f);e.target.value='';};"
+	"function pptShow(j){"
+	"var s=document.getElementById('pptState');"
+	"if(j&&j.ok){s.innerHTML='第 <b>'+(j.page||0)+'</b> / 共 '"
+	"+((j.total||0))+' 页';}"
+	"else{s.innerHTML='<b>未在放映</b>';}}"
+	"var pptBusy=false,pptLast=0;"
+	"function pptCall(act,btn){"
+	"if(pptBusy)return;pptBusy=true;"
+	"if(btn){btn.classList.add('hit');"
+	"setTimeout(function(){btn.classList.remove('hit')},140);}"
+	"api('/api/ppt?action='+act).then(function(r){return r.json()})"
+	".then(function(j){pptBusy=false;pptShow(j);})"
+	".catch(function(){pptBusy=false;pptShow(null);});}"
+	"document.getElementById('pptPrev').onclick=function(){"
+	"pptCall('prev',this);};"
+	"document.getElementById('pptNext').onclick=function(){"
+	"pptCall('next',this);};"
+	"function pptPoll(){"
+	"if(document.getElementById('pptView').hidden)return;"
+	"if(pptBusy)return;var now=Date.now();"
+	"if(now-pptLast<2500)return;pptLast=now;"
+	"api('/api/ppt?action=status').then(function(r){return r.json()})"
+	".then(function(j){pptBusy=false;pptShow(j);})"
+	".catch(function(){pptShow(null);});}"
+	"setInterval(pptPoll,2000);"
 	"function showTab(t){"
 	"Array.prototype.forEach.call(document.querySelectorAll('.tab'),function(x){"
 	"if(x.getAttribute('data-tab')===t)x.classList.add('on');"
 	"else x.classList.remove('on');});"
 	"document.getElementById('scenesView').hidden=(t!=='scenes');"
 	"document.getElementById('flowView').hidden=(t!=='flow');"
-	"if(t==='flow'){renderFlow();}else{render();}"
+	"document.getElementById('pptView').hidden=(t!=='ppt');"
+	"if(t==='flow'){renderFlow();}"
+	"else if(t==='scenes'){render();}"
+	"else if(t==='ppt'){pptLast=0;pptPoll();}"
 	"}"
 	"Array.prototype.forEach.call(document.querySelectorAll('.tab'),"
 	"function(b){b.onclick=function(){showTab(b.getAttribute('data-tab'))};});"
@@ -1070,6 +1121,127 @@ static bool write_flow_file(const std::string &data)
 	bool ok = fwrite(data.data(), 1, data.size(), f) == data.size();
 	fclose(f);
 	return ok;
+}
+
+/* ---------------- PPT 远程翻页（调 PowerPoint 的 COM，路线 3b） ----------------
+   网页按钮 → 起一个极小的解释器进程（优先 cscript + VBScript，约 100~200ms；
+   VBScript 被系统禁用时回退 Windows PowerShell + 同一套 COM）→ 用
+   SlideShowWindows.Item(1).View 执行 Next()/Previous()，再回读 CurrentShowPosition。
+
+   好处：不抢窗口焦点、不需要 PPT 停在屏幕最前，OBS 输出画面完全不受影响。
+   前提：PowerPoint 已按 F5 进入放映，且与 OBS 在同一个桌面会话里。 */
+
+static std::string trim_str(const std::string &s)
+{
+	size_t a = 0, b = s.size();
+	while (a < b && (unsigned char)s[a] <= 32)
+		a++;
+	while (b > a && (unsigned char)s[b - 1] <= 32)
+		b--;
+	return s.substr(a, b - a);
+}
+
+/* 起一个隐藏的控制台子进程，抓它的 stdout，最多等 timeout_ms */
+static std::string run_capture(const std::string &cmdline, DWORD timeout_ms)
+{
+	SECURITY_ATTRIBUTES sa = {};
+	sa.nLength = sizeof(sa);
+	sa.bInheritHandle = TRUE;
+
+	HANDLE rd = nullptr, wr = nullptr;
+	if (!CreatePipe(&rd, &wr, &sa, 0))
+		return std::string();
+	SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
+
+	STARTUPINFOA si = {};
+	si.cb = sizeof(si);
+	si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+	si.wShowWindow = SW_HIDE;
+	si.hStdOutput = wr;
+	si.hStdError = wr;
+	si.hStdInput = nullptr;
+
+	std::vector<char> cmd(cmdline.begin(), cmdline.end());
+	cmd.push_back('\0');
+
+	PROCESS_INFORMATION pi = {};
+	BOOL ok = CreateProcessA(nullptr, cmd.data(), nullptr, nullptr, TRUE,
+				 CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+	CloseHandle(wr);
+	if (!ok) {
+		CloseHandle(rd);
+		return std::string();
+	}
+
+	if (WaitForSingleObject(pi.hProcess, timeout_ms) == WAIT_TIMEOUT)
+		TerminateProcess(pi.hProcess, 1);
+	CloseHandle(pi.hThread);
+	CloseHandle(pi.hProcess);
+
+	std::string out;
+	DWORD avail = 0, got = 0;
+	char buf[1000];
+	while (PeekNamedPipe(rd, nullptr, 0, nullptr, &avail, nullptr) &&
+	       avail > 0) {
+		if (!ReadFile(rd, buf, sizeof(buf), &got, nullptr) || got == 0)
+			break;
+		out.append(buf, got);
+	}
+	CloseHandle(rd);
+	return trim_str(out);
+}
+
+static std::string run_ppt_action(const std::string &action, int slide)
+{
+	static std::mutex mtx;
+	std::lock_guard<std::mutex> lk(mtx);
+
+	/* 一次只跑一个，避免连着点两下时两个进程抢同一个 COM 对象 */
+	std::string act = action;
+	if (act != "next" && act != "prev" && act != "status" &&
+	    act != "goto" && act != "first" && act != "last")
+		act = "status";
+	if (slide < 1)
+		slide = 0;
+
+	std::string out;
+
+	char *vbs = obs_module_file("ppt-remote.vbs");
+	if (vbs) {
+		std::string cs = "C:\\Windows\\System32\\cscript.exe";
+		if (GetFileAttributesA(cs.c_str()) == INVALID_FILE_ATTRIBUTES)
+			cs = "cscript.exe";
+		std::string cmd = "\"" + cs + "\" //nologo \"" +
+				  std::string(vbs) + "\" " + act;
+		if (slide > 0)
+			cmd += " " + std::to_string(slide);
+		out = run_capture(cmd, 6000);
+		bfree(vbs);
+	}
+
+	if (out.find("\"ok\"") == std::string::npos) {
+		char *ps = obs_module_file("ppt-remote.ps1");
+		if (ps) {
+			std::string exe =
+				"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
+			if (GetFileAttributesA(exe.c_str()) ==
+			    INVALID_FILE_ATTRIBUTES)
+				exe = "powershell.exe";
+			std::string cmd = "\"" + exe +
+					  "\" -NoProfile -NonInteractive"
+					  " -ExecutionPolicy Bypass -File \"" +
+					  std::string(ps) + "\" -Action " + act;
+			if (slide > 0)
+				cmd += " -Slide " + std::to_string(slide);
+			out = run_capture(cmd, 12000);
+			bfree(ps);
+		}
+	}
+
+	size_t a = out.find('{'), b = out.rfind('}');
+	if (a == std::string::npos || b == std::string::npos || b < a)
+		return "{\"ok\":false,\"err\":\"helper_failed\"}";
+	return out.substr(a, b - a + 1);
 }
 
 /* 从头部里取 Content-Length（大小写都认） */
@@ -1200,6 +1372,13 @@ static void handle_client(SOCKET s)
 		std::string j = "{\"ok\":" +
 				std::string(how == "none" ? "false" : "true") +
 				",\"via\":\"" + how + "\"}";
+		send_response(s, "application/json; charset=utf-8", j.data(),
+			      j.size());
+	} else if (path == "/api/ppt") {
+		std::string action = param("action");
+		int slide = atoi(param("n").c_str());
+		std::string j = run_ppt_action(
+			action.empty() ? std::string("status") : action, slide);
 		send_response(s, "application/json; charset=utf-8", j.data(),
 			      j.size());
 	} else if (path == "/api/thumb") {
