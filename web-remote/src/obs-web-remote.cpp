@@ -41,7 +41,7 @@
 #include <algorithm>
 
 #define PLUGIN_NAME "obs-web-remote"
-#define PLUGIN_VERSION "1.0.21"
+#define PLUGIN_VERSION "1.0.22"
 
 #define DEFAULT_PORT 8899
 #define THUMB_W 320
@@ -812,7 +812,8 @@ static const char *PAGE_HTML =
 	"<div id=\"musicView\" hidden>"
 	"<div id=\"musToolbar\"><span id=\"musTitle\">音乐库</span>"
 	"<button id=\"musUp\">＋ 上传</button>"
-	"<button id=\"musAddLocal\">＋ 本地文件</button>"
+	"<button id=\"musAddLocal\">＋ 本机文件</button>"
+	"<button id=\"musAddUrl\">＋ 链接</button>"
 	"<button id=\"musExp\">导出清单</button>"
 	"<button id=\"musExpFull\">导出含音频</button>"
 	"<button id=\"musPack\">导出文件包</button>"
@@ -1170,6 +1171,37 @@ static const char *PAGE_HTML =
 	"var musSeq=0,musVSeq=-1,musLib=[],musCur='';"
 	"function musEntry(n){for(var i=0;i<musLib.length;i++){"
 	"if(musLib[i].name===n)return musLib[i];}return null;}"
+	"var blobCur='';"
+	"function musHint(t){var bar=document.getElementById('musBar');"
+	"bar.hidden=false;bar.querySelector('.t').textContent=t;}"
+	"var idbP=null;"
+	"function idb(){if(idbP)return idbP;"
+	"idbP=new Promise(function(res){try{var r=indexedDB.open('wrFiles',1);"
+	"r.onupgradeneeded=function(){r.result.createObjectStore('h')};"
+	"r.onsuccess=function(){res(r.result)};r.onerror=function(){res(null)};"
+	"}catch(e){res(null)}});return idbP;}"
+	"function putHandle(k,h){return idb().then(function(d){if(!d)return;"
+	"var t=d.transaction('h','readwrite');t.objectStore('h').put(h,k);});}"
+	"function getHandle(k){return idb().then(function(d){if(!d)return null;"
+	"return new Promise(function(res){var t=d.transaction('h','readonly');"
+	"var q=t.objectStore('h').get(k);"
+	"q.onsuccess=function(){res(q.result||null)};"
+	"q.onerror=function(){res(null)};});});}"
+	"function permOk(h){if(!h.queryPermission)return Promise.resolve(true);"
+	"return h.queryPermission({mode:'read'}).then(function(p){"
+	"if(p==='granted')return true;"
+	"if(!h.requestPermission)return false;"
+	"return h.requestPermission({mode:'read'})"
+	".then(function(q){return q==='granted'}).catch(function(){return false});"
+	"}).catch(function(){return false});}"
+	"function paFS(name){"
+	"getHandle(name).then(function(h){if(!h)throw 0;"
+	"return permOk(h).then(function(ok){if(!ok)throw 0;return h.getFile();});})"
+	".then(function(f){if(blobCur)URL.revokeObjectURL(blobCur);"
+	"blobCur=URL.createObjectURL(f);pa.src=blobCur;pa.currentTime=0;"
+	"var p=pa.play();if(p&&p.catch)p.catch(function(){"
+	"musHint('电脑浏览器拦住了声音：在电脑页面上点一下再试');});})"
+	".catch(function(){musHint('先在电脑页面点一下，给「'+name+'」授权读取');});}"
 	"function musSrc(n){var e=musEntry(n);"
 	"if(e&&e.local)return '/api/music?action=localfile&n='+encodeURIComponent(n);"
 	"return '/api/music?action=file&n='+encodeURIComponent(n)}"
@@ -1200,6 +1232,8 @@ static const char *PAGE_HTML =
 	"if(!isPC)return;"
 	"if(cmd==='play'&&name){"
 	"setVolPct(vol);"
+	"var me=musEntry(name);"
+	"if(me&&me.fs){paFS(name);return;}"
 	"var s=musSrc(name);"
 	"if(pa.getAttribute('src')!==s){pa.src=s;}"
 	"pa.currentTime=0;"
@@ -1243,7 +1277,7 @@ static const char *PAGE_HTML =
 	"h+='<div class=\"mrow\"><div class=\"mn\">'+(on?'♪ ':'')+esc(m.name)"
 	"+'</div>';"
 	"if(m.local){h+='<span class=\"mtag'+(m.ok===false?' bad':'')+'\">'"
-	"+(m.url?'链接':(m.ok===false?'找不到':'本地'))+'</span>';}"
+	"+(m.url?'链接':(m.fs?'本机':(m.ok===false?'找不到':'本地')))+'</span>';}"
 	"h+='<div class=\"msz\">'+fmtSize(m.size)+'</div>';"
 	"h+='<button class=\"pl\" data-mplay2=\"'+i+'\">'+(on?'停止':'▶ 播放')"
 	"+'</button>';"
@@ -1391,7 +1425,22 @@ static const char *PAGE_HTML =
 	"return;}document.getElementById('pkUrl').value='';pkShow(0);"
 	"loadMusic();}).catch(function(){});};"
 	"document.getElementById('musAddLocal').onclick=function(){"
-	"pkShow(1);pkLoad('');};"
+	"if(!window.showOpenFilePicker){pkShow(1);pkLoad('');return;}"
+	"window.showOpenFilePicker({multiple:true,types:[{description:'音频',"
+	"accept:{'audio/*':['.mp3','.m4a','.aac','.wav','.ogg','.flac']}}]})"
+	".then(function(hs){var chain=Promise.resolve();"
+	"hs.forEach(function(h){chain=chain.then(function(){"
+	"return fetch('/api/music?action=addfs&n='+encodeURIComponent(h.name))"
+	".then(function(r){return r.json()}).then(function(j){"
+	"if(j&&j.ok)return putHandle(j.name,h);});});});"
+	"return chain.then(function(){loadMusic();});})"
+	".catch(function(){});};"
+	"document.getElementById('musAddUrl').onclick=function(){"
+	"var u=prompt('音频直链（http/https，mp3 等）：','');if(!u)return;"
+	"fetch('/api/music?action=addurl&p='+encodeURIComponent(u))"
+	".then(function(r){return r.json()})"
+	".then(function(j){if(!j||!j.ok){alert('链接要 http:// 或 https:// 开头');"
+	"return;}loadMusic();}).catch(function(){});};"
 	"document.getElementById('musImp').onclick=function(){"
 	"document.getElementById('musImpFile').click();};"
 	"document.getElementById('musImpFile').onchange=function(e){"
@@ -1407,6 +1456,9 @@ static const char *PAGE_HTML =
 	"+(it.vol!=null?'&v='+it.vol:'')+"
 	"{method:'POST',body:bl}).then(function(r){return r.json()})"
 	".then(function(j){if(j&&j.ok)done++;});}"
+	"if(it.fs){return fetch('/api/music?action=addfs&n='"
+	"+encodeURIComponent(it.name)).then(function(r){return r.json()})"
+	".then(function(j){if(j&&j.ok)done++;});}"
 	"if(it.local&&it.p){"
 	"return fetch('/api/music?action=addlocal&p='+encodeURIComponent(it.p)"
 	"+'&n='+encodeURIComponent(it.name)).then(function(r){return r.json()})"
@@ -1419,7 +1471,11 @@ static const char *PAGE_HTML =
 	"rd.readAsText(f);e.target.value='';};"
 	"if(isPC){document.addEventListener('pointerdown',function(){"
 	"if(pa.paused&&pa.getAttribute('src')){var p=pa.play();"
-	"if(p&&p.catch)p.catch(function(){});}},{passive:true});}"
+	"if(p&&p.catch)p.catch(function(){});}"
+	"musLib.forEach(function(m){if(m.fs)getHandle(m.name).then(function(h){"
+	"if(h&&h.requestPermission)"
+	"h.requestPermission({mode:'read'}).catch(function(){});});});"
+	"}, {passive:true});}"
 	"function pptShow(j){"
 	"var s=document.getElementById('pptState');"
 	"if(typeof pptExt!=='undefined'&&!pptExt){"
@@ -1510,6 +1566,7 @@ static const char *PAGE_HTML =
 	"document.getElementById('musImp').hidden=true;"
 	"document.getElementById('musUp').hidden=true;"
 	"document.getElementById('musAddLocal').hidden=true;"
+	"document.getElementById('musAddUrl').hidden=true;"
 	"document.getElementById('musExp').hidden=true;"
 	"document.getElementById('musExpFull').hidden=true;"
 	"document.getElementById('musPack').hidden=true;}"
@@ -1879,6 +1936,7 @@ static long long file_size_of(const std::string &path)
 /* 音乐库列表：music 目录下的文件 + 本地引用 */
 static int read_music_vol(const std::string &name);
 static bool is_url_path(const std::string &p);
+static bool is_fs_path(const std::string &p);
 
 static std::string list_music_json()
 {
@@ -1914,12 +1972,14 @@ static std::string list_music_json()
 			out += ",";
 		first = false;
 		bool url = is_url_path(m.path);
-		long long sz = url ? 0 : file_size_of(m.path);
+		bool fs = is_fs_path(m.path);
+		long long sz = (url || fs) ? 0 : file_size_of(m.path);
 		out += "{\"name\":\"" + json_escape(m.name) + "\",\"size\":" +
 		       std::to_string(sz) + ",\"vol\":" + std::to_string(m.vol) +
 		       ",\"local\":true,\"url\":" + (url ? "true" : "false") +
-		       ",\"p\":\"" + json_escape(m.path) + "\",\"ok\":" +
-		       ((url || sz > 0) ? "true" : "false") + "}";
+		       ",\"fs\":" + (fs ? "true" : "false") + ",\"p\":\"" +
+		       (fs ? "" : json_escape(m.path)) + "\",\"ok\":" +
+		       ((url || fs || sz > 0) ? "true" : "false") + "}";
 	}
 	out += "]}";
 	return out;
@@ -2100,6 +2160,52 @@ static bool is_url_path(const std::string &p)
 {
 	return p.size() > 7 && (p.compare(0, 7, "http://") == 0 ||
 				p.compare(0, 8, "https://") == 0);
+}
+
+/* 这种条目靠电脑页面的文件句柄播放（浏览器安全限制拿不到绝对路径） */
+static bool is_fs_path(const std::string &p)
+{
+	return p == "fs:";
+}
+
+/* 往库里加一条"浏览器句柄"条目：只存名字和音量，音频留在原位置 */
+static std::string add_local_fs(const std::string &want)
+{
+	std::string n = sanitize_music_name(want);
+	if (n.empty() || n.find('.') == std::string::npos)
+		return "";
+	auto db = read_local_db();
+	auto exists = [&](const std::string &t) {
+		for (auto &m : db)
+			if (m.name == t)
+				return true;
+		return GetFileAttributesA((music_dir() + "\\" + t).c_str()) !=
+		       INVALID_FILE_ATTRIBUTES;
+	};
+	if (exists(n)) {
+		std::string stem = n, ext;
+		size_t dot = n.find_last_of('.');
+		if (dot != std::string::npos) {
+			stem = n.substr(0, dot);
+			ext = n.substr(dot);
+		}
+		for (int k = 2; k < 999; k++) {
+			std::string t = stem + " (" + std::to_string(k) + ")" + ext;
+			if (!exists(t)) {
+				n = t;
+				break;
+			}
+		}
+	}
+	local_music m;
+	m.name = n;
+	m.path = "fs:";
+	m.vol = 100;
+	db.push_back(m);
+	if (!write_local_db(db))
+		return "";
+	blog(LOG_INFO, "[web-remote] 添加本机文件（句柄方式）：%s", n.c_str());
+	return n;
 }
 
 static bool http_get(const std::string &url, std::string &out, size_t limit)
@@ -2327,8 +2433,11 @@ static std::string music_json(bool with_audio)
 		out += "{\"name\":\"" + json_escape(name) + "\",\"vol\":" +
 		       std::to_string(vol);
 		if (local) {
-			out += ",\"local\":true,\"p\":\"" + json_escape(path) +
-			       "\"";
+			out += ",\"local\":true";
+			if (is_fs_path(path))
+				out += ",\"fs\":true";
+			else
+				out += ",\"p\":\"" + json_escape(path) + "\"";
 		}
 		if (with_audio) {
 			std::string data;
@@ -2492,8 +2601,8 @@ static std::string music_pack_zip()
 		FindClose(h);
 	}
 	for (auto &m : read_local_db()) {
-		if (is_url_path(m.path))
-			continue; /* 链接的音频不进包，文件包里留的是路径清单 */
+		if (is_url_path(m.path) || is_fs_path(m.path))
+			continue; /* 链接与句柄条目没有可打包的文件 */
 		fs.push_back({"local/" + m.name, m.path});
 	}
 	return make_zip(fs);
@@ -2796,6 +2905,14 @@ static void handle_client(SOCKET s)
 				      j.data(), j.size());
 		} else if (action == "addurl") {
 			std::string n = add_local_url(param("p"));
+			std::string j = n.empty()
+						? "{\"ok\":false}"
+						: "{\"ok\":true,\"name\":\"" +
+							  json_escape(n) + "\"}";
+			send_response(s, "application/json; charset=utf-8",
+				      j.data(), j.size());
+		} else if (action == "addfs") {
+			std::string n = add_local_fs(param("n"));
 			std::string j = n.empty()
 						? "{\"ok\":false}"
 						: "{\"ok\":true,\"name\":\"" +
