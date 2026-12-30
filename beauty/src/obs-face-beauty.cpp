@@ -25,7 +25,7 @@
 #include <cstdio>
 #include <string>
 
-#define PLUGIN_VERSION "1.0.6"
+#define PLUGIN_VERSION "1.0.7"
 
 /* 检测用小图尺寸 */
 #define DET_W 320
@@ -98,6 +98,39 @@ float skinMask(float3 c)
 	return saturate(m);
 }
 
+/* 保边磨皮采样：颜色相近的邻居才参与平均，颜色差别大的（眼睛、嘴唇、
+   眉毛、鼻翼边）权重自动趋近 0，所以磨得重也不会把五官糊掉 */
+float3 bilatTap(float2 uv, float3 c0, float2 r, float sigma)
+{
+	float2 d1 = r;
+	float2 d2 = r * 0.7071;
+
+	float3 s0 = sampleImg(uv + float2( d1.x, 0.0));
+	float3 s1 = sampleImg(uv + float2(-d1.x, 0.0));
+	float3 s2 = sampleImg(uv + float2(0.0,  d1.y));
+	float3 s3 = sampleImg(uv + float2(0.0, -d1.y));
+	float3 s4 = sampleImg(uv + float2( d2.x,  d2.y));
+	float3 s5 = sampleImg(uv + float2(-d2.x,  d2.y));
+	float3 s6 = sampleImg(uv + float2( d2.x, -d2.y));
+	float3 s7 = sampleImg(uv + float2(-d2.x, -d2.y));
+
+	float inv2 = 1.0 / max(sigma * sigma, 1e-6);
+
+	float w0 = exp(-dot(s0 - c0, s0 - c0) * inv2) * 0.90;
+	float w1 = exp(-dot(s1 - c0, s1 - c0) * inv2) * 0.90;
+	float w2 = exp(-dot(s2 - c0, s2 - c0) * inv2) * 0.90;
+	float w3 = exp(-dot(s3 - c0, s3 - c0) * inv2) * 0.90;
+	float w4 = exp(-dot(s4 - c0, s4 - c0) * inv2) * 0.55;
+	float w5 = exp(-dot(s5 - c0, s5 - c0) * inv2) * 0.55;
+	float w6 = exp(-dot(s6 - c0, s6 - c0) * inv2) * 0.55;
+	float w7 = exp(-dot(s7 - c0, s7 - c0) * inv2) * 0.55;
+
+	float3 acc = c0 + s0 * w0 + s1 * w1 + s2 * w2 + s3 * w3 +
+		     s4 * w4 + s5 * w5 + s6 * w6 + s7 * w7;
+	float wsum = 1.0 + w0 + w1 + w2 + w3 + w4 + w5 + w6 + w7;
+	return acc / wsum;
+}
+
 float4 PS(VertOut v) : TARGET
 {
 	float2 uv = v.uv;
@@ -113,22 +146,20 @@ float4 PS(VertOut v) : TARGET
 	float skin = skinMask(c);
 
 	if (smoothAmt > 0.001) {
-		float2 p1 = texel * 1.8;
+		/* 双尺度保边模糊：小半径保住毛孔质感，大半径压肤色不均 */
+		float2 p1 = texel * 2.2;
 		float3 b1 = (sampleImg(wuv + float2(p1.x, 0)) + sampleImg(wuv - float2(p1.x, 0)) +
 			     sampleImg(wuv + float2(0, p1.y)) + sampleImg(wuv - float2(0, p1.y))) * 0.25;
-		float2 p2 = texel * 4.0;
-		float3 b2 = (sampleImg(wuv + float2(p2.x, 0)) + sampleImg(wuv - float2(p2.x, 0)) +
-			     sampleImg(wuv + float2(0, p2.y)) + sampleImg(wuv - float2(0, p2.y))) * 0.25;
-		float3 sm = lerp(b2, b1, 0.45);
+		float3 b2 = bilatTap(wuv, c, texel * 6.0, 0.10);
+		float3 sm = lerp(b1, b2, 0.60);
 
-		/* 频率分离：把细节（眼睛、睫毛、嘴唇边缘、鼻翼）留住，
-		   只压平低频的肤色不均，避免整张脸糊成一片 */
+		/* 频率分离：把细节（眼睛、睫毛、嘴唇边缘、鼻翼）按比例加回来 */
 		float3 detail = c - sm;
 		float dm = max(max(abs(detail.r), abs(detail.g)), abs(detail.b));
-		float protect = 1.0 - smoothstep(0.05, 0.14, dm);
+		float protect = 1.0 - smoothstep(0.06, 0.18, dm);
 
-		float amt = smoothAmt * skin * protect * 0.9;
-		o = lerp(o, sm + detail * 0.75, amt);
+		float amt = smoothAmt * skin * protect * 1.25;
+		o = lerp(o, sm + detail * 0.55, saturate(amt));
 	}
 
 	if (whiteAmt > 0.001) {
@@ -610,7 +641,7 @@ static void beauty_update(void *data, obs_data_t *settings)
 static void beauty_get_defaults(obs_data_t *settings)
 {
 	obs_data_set_default_double(settings, "slim", 40.0);
-	obs_data_set_default_double(settings, "smooth", 35.0);
+	obs_data_set_default_double(settings, "smooth", 50.0);
 	obs_data_set_default_double(settings, "white", 15.0);
 	obs_data_set_default_double(settings, "rosy", 10.0);
 	obs_data_set_default_int(settings, "interval", 5);
