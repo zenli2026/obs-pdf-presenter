@@ -25,7 +25,7 @@
 #include <cstdio>
 #include <string>
 
-#define PLUGIN_VERSION "1.0.7"
+#define PLUGIN_VERSION "1.0.8"
 
 /* 检测用小图尺寸 */
 #define DET_W 320
@@ -147,19 +147,22 @@ float4 PS(VertOut v) : TARGET
 
 	if (smoothAmt > 0.001) {
 		/* 双尺度保边模糊：小半径保住毛孔质感，大半径压肤色不均 */
-		float2 p1 = texel * 2.2;
+		float2 p1 = texel * 3.0;
 		float3 b1 = (sampleImg(wuv + float2(p1.x, 0)) + sampleImg(wuv - float2(p1.x, 0)) +
 			     sampleImg(wuv + float2(0, p1.y)) + sampleImg(wuv - float2(0, p1.y))) * 0.25;
-		float3 b2 = bilatTap(wuv, c, texel * 6.0, 0.10);
-		float3 sm = lerp(b1, b2, 0.60);
+		float3 b3 = bilatTap(wuv, c, texel * 8.0, 0.12);
+		float2 p2 = texel * 4.2;
+		float3 b2 = (sampleImg(wuv + float2(p2.x, 0)) + sampleImg(wuv - float2(p2.x, 0)) +
+			     sampleImg(wuv + float2(0, p2.y)) + sampleImg(wuv - float2(0, p2.y))) * 0.25;
+		float3 sm = lerp(lerp(b1, b2, 0.55), b3, 0.55);
 
 		/* 频率分离：把细节（眼睛、睫毛、嘴唇边缘、鼻翼）按比例加回来 */
 		float3 detail = c - sm;
 		float dm = max(max(abs(detail.r), abs(detail.g)), abs(detail.b));
-		float protect = 1.0 - smoothstep(0.06, 0.18, dm);
+		float protect = 1.0 - smoothstep(0.06, 0.20, dm);
 
-		float amt = smoothAmt * skin * protect * 1.25;
-		o = lerp(o, sm + detail * 0.55, saturate(amt));
+		float amt = smoothAmt * skin * protect * 2.6;
+		o = lerp(o, sm + detail * 0.50, saturate(amt));
 	}
 
 	if (whiteAmt > 0.001) {
@@ -641,7 +644,7 @@ static void beauty_update(void *data, obs_data_t *settings)
 static void beauty_get_defaults(obs_data_t *settings)
 {
 	obs_data_set_default_double(settings, "slim", 40.0);
-	obs_data_set_default_double(settings, "smooth", 50.0);
+	obs_data_set_default_double(settings, "smooth", 55.0);
 	obs_data_set_default_double(settings, "white", 15.0);
 	obs_data_set_default_double(settings, "rosy", 10.0);
 	obs_data_set_default_int(settings, "interval", 5);
@@ -737,7 +740,7 @@ static obs_properties_t *beauty_get_properties(void *data)
 
 	obs_properties_add_float_slider(p, "smooth",
 					u8"磨皮",
-					0.0, 100.0, 1.0);
+					0.0, 200.0, 1.0);
 	obs_properties_add_float_slider(p, "white",
 					u8"美白", 0.0,
 					100.0, 1.0);
