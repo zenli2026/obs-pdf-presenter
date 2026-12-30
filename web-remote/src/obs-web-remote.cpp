@@ -38,7 +38,7 @@
 #include <algorithm>
 
 #define PLUGIN_NAME "obs-web-remote"
-#define PLUGIN_VERSION "1.0.18"
+#define PLUGIN_VERSION "1.0.19"
 
 #define DEFAULT_PORT 8899
 #define THUMB_W 320
@@ -638,9 +638,13 @@ static const char *PAGE_HTML =
 	"#flowRows .mline button{border:0;border-radius:14px;padding:5px 10px;"
 	"font:inherit;font-size:11px;background:#262a30;color:#9aa0a6;flex:none}"
 	"#flowRows .mline button.on{background:#2b2528;color:#8fd18f}"
-	"#musToolbar{display:flex;align-items:center;gap:8px;margin-bottom:12px}"
+	"#musToolbar{display:flex;align-items:center;gap:8px;margin-bottom:12px;"
+	"flex-wrap:wrap}"
 	"#musTitle{flex:1;min-width:0;font-size:12px;color:#8b9096;"
 	"white-space:nowrap;overflow:hidden;text-overflow:ellipsis}"
+	"#musList .mtag{flex:none;font-size:11px;padding:2px 7px;border-radius:10px;"
+	"background:#2b3a2b;color:#8fd18f}"
+	"#musList .mtag.bad{background:#3a2b2b;color:#e08b8b}"
 	"#musToolbar button{border:0;border-radius:20px;padding:8px 12px;"
 	"font:inherit;font-size:12px;background:#212429;color:#e8eaed;flex:none}"
 	"#musList .mrow{display:flex;align-items:center;gap:8px;flex-wrap:wrap;"
@@ -783,7 +787,10 @@ static const char *PAGE_HTML =
 	"<div id=\"musicView\" hidden>"
 	"<div id=\"musToolbar\"><span id=\"musTitle\">音乐库</span>"
 	"<button id=\"musUp\">＋ 上传</button>"
-	"<button id=\"musExp\">导出 JSON</button>"
+	"<button id=\"musAddLocal\">＋ 本地文件</button>"
+	"<button id=\"musExp\">导出清单</button>"
+	"<button id=\"musExpFull\">导出含音频</button>"
+	"<button id=\"musPack\">导出文件包</button>"
 	"<button id=\"musImp\">导入 JSON</button></div>"
 	"<div id=\"musList\"></div></div>"
 	"<div id=\"flowView\" hidden>"
@@ -1127,7 +1134,11 @@ static const char *PAGE_HTML =
 	"rd.readAsText(f);e.target.value='';};"
 	"var pa=document.getElementById('pa');"
 	"var musSeq=0,musVSeq=-1,musLib=[],musCur='';"
-	"function musSrc(n){return '/api/music?action=file&n='+encodeURIComponent(n)}"
+	"function musEntry(n){for(var i=0;i<musLib.length;i++){"
+	"if(musLib[i].name===n)return musLib[i];}return null;}"
+	"function musSrc(n){var e=musEntry(n);"
+	"if(e&&e.local)return '/api/music?action=localfile&n='+encodeURIComponent(n);"
+	"return '/api/music?action=file&n='+encodeURIComponent(n)}"
 	"function itemMusic(it){"
 	"var m=it.m;if(!m){m=it.a?[it.a]:[];it.m=m;}return m;}"
 	"function musShow(cmd,name){"
@@ -1197,11 +1208,13 @@ static const char *PAGE_HTML =
 	"var vv=(m.vol==null?100:m.vol);"
 	"h+='<div class=\"mrow\"><div class=\"mn\">'+(on?'♪ ':'')+esc(m.name)"
 	"+'</div>';"
+	"if(m.local){h+='<span class=\"mtag'+(m.ok===false?' bad':'')+'\">'"
+	"+(m.ok===false?'找不到':'本地')+'</span>';}"
 	"h+='<div class=\"msz\">'+fmtSize(m.size)+'</div>';"
 	"h+='<button class=\"pl\" data-mplay2=\"'+i+'\">'+(on?'停止':'▶ 播放')"
 	"+'</button>';"
 	"if(isPC){h+='<button data-mren=\"'+i+'\">改名</button>';"
-	"h+='<button data-mrm=\"'+i+'\">删除</button>';}"
+	"h+='<button data-mrm=\"'+i+'\">'+(m.local?'移除':'删除')+'</button>';}"
 	"h+='<div class=\"mvol\">音量 <input type=\"range\" min=\"0\" max=\"200\""
 	" step=\"5\" value=\"'+vv+'\" data-mvol=\"'+i+'\"><b>'+vv+'%</b></div>';"
 	"h+='</div>';});"
@@ -1236,7 +1249,7 @@ static const char *PAGE_HTML =
 	"fixFlowMusic(m2.name,nn);loadMusic();}).catch(function(){});return;}"
 	"var rm=e.target.closest('[data-mrm]');"
 	"if(rm){var m3=musLib[+rm.getAttribute('data-mrm')];if(!m3)return;"
-	"if(!confirm('删除「'+m3.name+'」？流程里引用它的地方会失效'))return;"
+	"if(!confirm((m3.local?'从库里移除「':'删除「')+m3.name+'」？'))return;"
 	"fetch('/api/music?action=del&n='+encodeURIComponent(m3.name))"
 	".then(function(r){return r.json()})"
 	".then(function(j){if(!j||!j.ok){alert('删除失败');return;}loadMusic();})"
@@ -1282,22 +1295,31 @@ static const char *PAGE_HTML =
 	".then(function(j){if(!j||!j.ok){alert('上传失败');return;}loadMusic();})"
 	".catch(function(){alert('上传失败，确认 OBS 还开着')});"
 	"e.target.value='';};"
-	"document.getElementById('musExp').onclick=function(){"
+	"function dl(bl,name){var u=URL.createObjectURL(bl);"
+	"var a=document.createElement('a');a.href=u;a.download=name;"
+	"document.body.appendChild(a);a.click();"
+	"setTimeout(function(){if(a.parentNode)a.parentNode.removeChild(a);"
+	"URL.revokeObjectURL(u)},1500);}"
+	"function musDl(audio,url,fn){"
 	"if(!musLib.length){alert('音乐库是空的');return;}"
-	"var jobs=musLib.map(function(m){"
-	"return fetch('/api/music?action=file&n='+encodeURIComponent(m.name))"
-	".then(function(r){return r.blob()})"
-	".then(function(b){return readAsB64(b)})"
-	".then(function(d){return {name:m.name,vol:(m.vol==null?100:m.vol),"
-	"data:d};});});"
-	"Promise.all(jobs).then(function(arr){"
-	"var out=JSON.stringify({kind:'obs-web-remote-music',version:1,"
-	"items:arr});var bl=new Blob([out],{type:'application/json'});"
-	"var u=URL.createObjectURL(bl);var a=document.createElement('a');"
-	"a.href=u;a.download='obs-music.json';document.body.appendChild(a);"
-	"a.click();setTimeout(function(){if(a.parentNode)"
-	"a.parentNode.removeChild(a);URL.revokeObjectURL(u)},1500);})"
-	".catch(function(){alert('导出失败');});};"
+	"fetch(url).then(function(r){return r.blob()})"
+	".then(function(b){dl(b,fn);}).catch(function(){alert('导出失败');});}"
+	"document.getElementById('musExp').onclick=function(){"
+	"musDl(0,'/api/music?action=export&audio=0','obs-music.json');};"
+	"document.getElementById('musExpFull').onclick=function(){"
+	"musDl(1,'/api/music?action=export&audio=1','obs-music-full.json');};"
+	"document.getElementById('musPack').onclick=function(){"
+	"var d=new Date();var m=('0'+(d.getMonth()+1)).slice(-2);"
+	"var dd=('0'+d.getDate()).slice(-2);"
+	"musDl(0,'/api/music?action=pack',"
+	"'obs-web-remote-包-'+d.getFullYear()+m+dd+'.zip');};"
+	"document.getElementById('musAddLocal').onclick=function(){"
+	"var p=prompt('本机音频的完整路径（资源管理器里 Shift+右键 → 复制文件地址）：','');"
+	"if(!p)return;"
+	"fetch('/api/music?action=addlocal&p='+encodeURIComponent(p))"
+	".then(function(r){return r.json()})"
+	".then(function(j){if(!j||!j.ok){alert('没找到这个文件，或不是 mp3/m4a/wav/ogg/flac');"
+	"return;}loadMusic();}).catch(function(){alert('添加失败');});};"
 	"document.getElementById('musImp').onclick=function(){"
 	"document.getElementById('musImpFile').click();};"
 	"document.getElementById('musImpFile').onchange=function(e){"
@@ -1306,13 +1328,21 @@ static const char *PAGE_HTML =
 	"var arr=[];try{var j=JSON.parse(rd.result);"
 	"arr=(j&&j.items)?j.items:(Array.isArray(j)?j:null);}catch(err){arr=null;}"
 	"if(!arr||!arr.length){alert('这个文件不是音乐库 JSON');return;}"
-	"var chain=Promise.resolve();"
+	"var chain=Promise.resolve();var done=0;"
 	"arr.forEach(function(it){chain=chain.then(function(){"
-	"var bl=b64ToBlob(it.data);"
+	"if(it.data){var bl=b64ToBlob(it.data);"
 	"return fetch('/api/music?n='+encodeURIComponent(it.name)"
 	"+(it.vol!=null?'&v='+it.vol:'')+"
-	"{method:'POST',body:bl});});});"
-	"chain.then(function(){loadMusic();alert('已导入 '+arr.length+' 首');})"
+	"{method:'POST',body:bl}).then(function(r){return r.json()})"
+	".then(function(j){if(j&&j.ok)done++;});}"
+	"if(it.local&&it.p){"
+	"return fetch('/api/music?action=addlocal&p='+encodeURIComponent(it.p)"
+	"+'&n='+encodeURIComponent(it.name)).then(function(r){return r.json()})"
+	".then(function(j){if(!j||!j.ok)return;done++;"
+	"if(it.vol!=null&&it.vol!==100)return fetch('/api/music?action=vol&n='"
+	"+encodeURIComponent(j.name)+'&v='+it.vol);});}"
+	"});});"
+	"chain.then(function(){loadMusic();alert('已导入 '+done+' 首');})"
 	".catch(function(){alert('导入失败');});};"
 	"rd.readAsText(f);e.target.value='';};"
 	"if(isPC){document.addEventListener('pointerdown',function(){"
@@ -1405,7 +1435,12 @@ static const char *PAGE_HTML =
 	"syncPptExt();loadFlow();loadMusic();musTick();tick();"
 	"setInterval(tick,1500);"
 	"if(isPhone){document.getElementById('musUp').hidden=true;"
-	"document.getElementById('musImp').hidden=true;}"
+	"document.getElementById('musImp').hidden=true;"
+	"document.getElementById('musUp').hidden=true;"
+	"document.getElementById('musAddLocal').hidden=true;"
+	"document.getElementById('musExp').hidden=true;"
+	"document.getElementById('musExpFull').hidden=true;"
+	"document.getElementById('musPack').hidden=true;}"
 	"</script></body></html>";
 
 static void send_all(SOCKET s, const void *data, size_t len)
@@ -1613,7 +1648,163 @@ static bool read_music_file(const std::string &name, std::string &out)
 	return !out.empty();
 }
 
-/* 音乐库列表：music 目录下所有文件 */
+/* ---------------- 本地引用（不上传、只记路径） ----------------
+   存在 %APPDATA%\...\obs-web-remote\music_local.txt，一行一首：
+       <音量>\t<库里的名字>\t<本机绝对路径>
+   这样导出 JSON 只是一个几十行的清单，不用把音频塞成 base64。 */
+struct local_music {
+	std::string name;
+	std::string path;
+	int vol = 100;
+};
+
+static std::string music_local_path()
+{
+	return config_dir() + "\\music_local.txt";
+}
+
+static std::vector<local_music> read_local_db()
+{
+	std::vector<local_music> out;
+	FILE *f = fopen(music_local_path().c_str(), "rb");
+	if (!f)
+		return out;
+	std::string s;
+	char buf[4096];
+	size_t n;
+	while ((n = fread(buf, 1, sizeof(buf), f)) > 0)
+		s.append(buf, n);
+	fclose(f);
+	size_t pos = 0;
+	while (pos < s.size()) {
+		size_t e = s.find('\n', pos);
+		if (e == std::string::npos)
+			e = s.size();
+		std::string line = s.substr(pos, e - pos);
+		pos = e + 1;
+		if (!line.empty() && line.back() == '\r')
+			line.pop_back();
+		if (line.empty())
+			continue;
+		size_t t1 = line.find('\t');
+		if (t1 == std::string::npos)
+			continue;
+		size_t t2 = line.find('\t', t1 + 1);
+		if (t2 == std::string::npos)
+			continue;
+		local_music m;
+		m.vol = atoi(line.substr(0, t1).c_str());
+		m.name = sanitize_music_name(line.substr(t1 + 1, t2 - t1 - 1));
+		m.path = line.substr(t2 + 1);
+		if (m.vol < 0)
+			m.vol = 0;
+		if (m.vol > 200)
+			m.vol = 200;
+		if (!m.name.empty() && !m.path.empty())
+			out.push_back(m);
+	}
+	return out;
+}
+
+static bool write_local_db(const std::vector<local_music> &db)
+{
+	FILE *f = fopen(music_local_path().c_str(), "wb");
+	if (!f)
+		return false;
+	for (auto &m : db) {
+		std::string line = std::to_string(m.vol) + "\t" + m.name + "\t" +
+				   m.path + "\n";
+		fwrite(line.data(), 1, line.size(), f);
+	}
+	fclose(f);
+	return true;
+}
+
+static int local_find(const std::string &name)
+{
+	std::string n = sanitize_music_name(name);
+	auto db = read_local_db();
+	for (size_t i = 0; i < db.size(); i++) {
+		if (db[i].name == n)
+			return (int)i;
+	}
+	return -1;
+}
+
+static bool read_any_file(const std::string &path, std::string &out,
+			  size_t limit = 256u * 1024u * 1024u)
+{
+	FILE *f = fopen(path.c_str(), "rb");
+	if (!f)
+		return false;
+	char buf[65536];
+	size_t got;
+	while ((got = fread(buf, 1, sizeof(buf), f)) > 0) {
+		out.append(buf, got);
+		if (out.size() > limit) {
+			fclose(f);
+			return false;
+		}
+	}
+	fclose(f);
+	return true;
+}
+
+static std::string b64_encode(const std::string &in)
+{
+	static const char *T =
+		"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+	std::string out;
+	out.reserve((in.size() + 2) / 3 * 4);
+	size_t i = 0;
+	while (i + 2 < in.size()) {
+		unsigned v = ((unsigned char)in[i] << 16) |
+			     ((unsigned char)in[i + 1] << 8) |
+			     (unsigned char)in[i + 2];
+		out += T[(v >> 18) & 63];
+		out += T[(v >> 12) & 63];
+		out += T[(v >> 6) & 63];
+		out += T[v & 63];
+		i += 3;
+	}
+	size_t rest = in.size() - i;
+	if (rest == 1) {
+		unsigned v = (unsigned char)in[i] << 16;
+		out += T[(v >> 18) & 63];
+		out += T[(v >> 12) & 63];
+		out += "==";
+	} else if (rest == 2) {
+		unsigned v = ((unsigned char)in[i] << 16) |
+			     ((unsigned char)in[i + 1] << 8);
+		out += T[(v >> 18) & 63];
+		out += T[(v >> 12) & 63];
+		out += T[(v >> 6) & 63];
+		out += "=";
+	}
+	return out;
+}
+
+static std::string local_path_of(const std::string &name)
+{
+	std::string n = sanitize_music_name(name);
+	auto db = read_local_db();
+	for (auto &m : db) {
+		if (m.name == n)
+			return m.path;
+	}
+	return "";
+}
+
+/* 目标文件的真实尺寸（不在本机就返回 0） */
+static long long file_size_of(const std::string &path)
+{
+	WIN32_FILE_ATTRIBUTE_DATA a;
+	if (!GetFileAttributesExA(path.c_str(), GetFileExInfoStandard, &a))
+		return 0;
+	return ((long long)a.nFileSizeHigh << 32) | (long long)a.nFileSizeLow;
+}
+
+/* 音乐库列表：music 目录下的文件 + 本地引用 */
 static int read_music_vol(const std::string &name);
 
 static std::string list_music_json()
@@ -1645,6 +1836,16 @@ static std::string list_music_json()
 		} while (FindNextFileA(h, &fd));
 		FindClose(h);
 	}
+	for (auto &m : read_local_db()) {
+		if (!first)
+			out += ",";
+		first = false;
+		long long sz = file_size_of(m.path);
+		out += "{\"name\":\"" + json_escape(m.name) + "\",\"size\":" +
+		       std::to_string(sz) + ",\"vol\":" + std::to_string(m.vol) +
+		       ",\"local\":true,\"p\":\"" + json_escape(m.path) +
+		       "\",\"ok\":" + (sz > 0 ? "true" : "false") + "}";
+	}
 	out += "]}";
 	return out;
 }
@@ -1654,6 +1855,14 @@ static bool delete_music_file(const std::string &name)
 	std::string n = sanitize_music_name(name);
 	if (n.empty())
 		return false;
+	auto db = read_local_db();
+	for (size_t i = 0; i < db.size(); i++) {
+		if (db[i].name == n) {
+			/* 本地引用：只从库里摘掉，不动用户自己的文件 */
+			db.erase(db.begin() + (long)i);
+			return write_local_db(db);
+		}
+	}
 	std::string dir = music_dir();
 	bool ok = DeleteFileA((dir + "\\" + n).c_str()) != 0;
 	DeleteFileA((dir + "\\" + n + ".vol").c_str());
@@ -1666,6 +1875,13 @@ static bool rename_music_file(const std::string &from, const std::string &to)
 	std::string b = sanitize_music_name(to);
 	if (a.empty() || b.empty() || b.find('.') == std::string::npos)
 		return false;
+	auto db = read_local_db();
+	for (size_t i = 0; i < db.size(); i++) {
+		if (db[i].name == a) {
+			db[i].name = b;
+			return write_local_db(db);
+		}
+	}
 	std::string dir = music_dir();
 	bool ok = MoveFileExA((dir + "\\" + a).c_str(),
 			      (dir + "\\" + b).c_str(),
@@ -1684,6 +1900,10 @@ static int read_music_vol(const std::string &name)
 	std::string n = sanitize_music_name(name);
 	if (n.empty())
 		return 100;
+	for (auto &m : read_local_db()) {
+		if (m.name == n)
+			return m.vol;
+	}
 	std::string path = music_dir() + "\\" + n + ".vol";
 	FILE *f = fopen(path.c_str(), "rb");
 	if (!f)
@@ -1710,6 +1930,16 @@ static bool write_music_vol(const std::string &name, int vol)
 		vol = 0;
 	if (vol > 200)
 		vol = 200;
+	auto db = read_local_db();
+	for (auto &m : db) {
+		if (m.name == n) {
+			m.vol = vol;
+			bool ok = write_local_db(db);
+			if (ok)
+				g_vol_rev.fetch_add(1);
+			return ok;
+		}
+	}
 	std::string path = music_dir() + "\\" + n + ".vol";
 	if (vol == 100) {
 		DeleteFileA(path.c_str());
@@ -1724,6 +1954,251 @@ static bool write_music_vol(const std::string &name, int vol)
 	fclose(f);
 	g_vol_rev.fetch_add(1);
 	return ok;
+}
+
+/* ---------------- 往库里加一条本地引用 ---------------- */
+static std::string add_local_music(const std::string &rawpath,
+				   const std::string &want)
+{
+	std::string path = rawpath;
+	/* 去掉 Windows 复制路径常见的首尾引号 */
+	while (!path.empty() && (path.front() == '"' || path.front() == ' '))
+		path.erase(path.begin());
+	while (!path.empty() &&
+	       (path.back() == '"' || path.back() == ' ' || path.back() == '\r' ||
+		path.back() == '\n'))
+		path.pop_back();
+	if (path.empty())
+		return "";
+	if (GetFileAttributesA(path.c_str()) == INVALID_FILE_ATTRIBUTES)
+		return "";
+	if (music_content_type(path) == "application/octet-stream")
+		return "";
+
+	std::string base = want.empty() ? path : want;
+	size_t s1 = base.find_last_of("\\/");
+	if (s1 != std::string::npos && want.empty())
+		base = base.substr(s1 + 1);
+	std::string n = sanitize_music_name(base);
+	if (n.empty() || n.find('.') == std::string::npos)
+		return "";
+
+	auto db = read_local_db();
+	auto exists = [&](const std::string &t) {
+		for (auto &m : db)
+			if (m.name == t)
+				return true;
+		return GetFileAttributesA((music_dir() + "\\" + t).c_str()) !=
+		       INVALID_FILE_ATTRIBUTES;
+	};
+	if (exists(n)) {
+		std::string stem = n, ext;
+		size_t dot = n.find_last_of('.');
+		if (dot != std::string::npos) {
+			stem = n.substr(0, dot);
+			ext = n.substr(dot);
+		}
+		for (int k = 2; k < 999; k++) {
+			std::string t = stem + " (" + std::to_string(k) + ")" + ext;
+			if (!exists(t)) {
+				n = t;
+				break;
+			}
+		}
+	}
+	local_music m;
+	m.name = n;
+	m.path = path;
+	m.vol = 100;
+	db.push_back(m);
+	if (!write_local_db(db))
+		return "";
+	blog(LOG_INFO, "[web-remote] 引用本地音乐：%s -> %s", n.c_str(),
+	     path.c_str());
+	return n;
+}
+
+/* ---------------- 音乐导出（清单 / 含音频 / 文件包） ---------------- */
+static std::string music_json(bool with_audio)
+{
+	std::string out = "{\"kind\":\"obs-web-remote-music\",\"version\":2,"
+			  "\"items\":[";
+	bool first = true;
+	auto push = [&](const std::string &name, int vol,
+			const std::string &path, bool local) {
+		if (!first)
+			out += ",";
+		first = false;
+		out += "{\"name\":\"" + json_escape(name) + "\",\"vol\":" +
+		       std::to_string(vol);
+		if (local) {
+			out += ",\"local\":true,\"p\":\"" + json_escape(path) +
+			       "\"";
+		}
+		if (with_audio) {
+			std::string data;
+			std::string src =
+				local ? path : (music_dir() + "\\" + name);
+			if (read_any_file(src, data, 160u * 1024u * 1024u))
+				out += ",\"data\":\"" + b64_encode(data) + "\"";
+		}
+		out += "}";
+	};
+
+	std::string pat = music_dir() + "\\*";
+	WIN32_FIND_DATAA fd;
+	HANDLE h = FindFirstFileA(pat.c_str(), &fd);
+	if (h != INVALID_HANDLE_VALUE) {
+		do {
+			if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+				continue;
+			std::string n = fd.cFileName;
+			if (n.empty() || n[0] == '.')
+				continue;
+			size_t nl = n.size();
+			if (nl > 4 && n.compare(nl - 4, 4, ".vol") == 0)
+				continue;
+			push(n, read_music_vol(n), "", false);
+		} while (FindNextFileA(h, &fd));
+		FindClose(h);
+	}
+	for (auto &m : read_local_db())
+		push(m.name, m.vol, m.path, true);
+	out += "]}";
+	return out;
+}
+
+static void zip16(std::string &s, unsigned v)
+{
+	s += (char)(v & 0xff);
+	s += (char)((v >> 8) & 0xff);
+}
+
+static void zip32(std::string &s, unsigned v)
+{
+	zip16(s, v & 0xffff);
+	zip16(s, v >> 16);
+}
+
+static unsigned crc32_buf(const std::string &d)
+{
+	static unsigned tbl[256];
+	static bool init = false;
+	if (!init) {
+		for (unsigned i = 0; i < 256; i++) {
+			unsigned c = i;
+			for (int k = 0; k < 8; k++)
+				c = (c & 1) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+			tbl[i] = c;
+		}
+		init = true;
+	}
+	unsigned c = 0xFFFFFFFFu;
+	for (size_t i = 0; i < d.size(); i++) {
+		c = tbl[(c ^ (unsigned char)d[i]) & 0xff] ^ (c >> 8);
+	}
+	return c ^ 0xFFFFFFFFu;
+}
+
+/* 只做存储（不压缩）的 zip，够用且不依赖外部库。
+   second 若是 "\x01MEM" 开头则当作内存内容，否则当文件路径读 */
+static std::string make_zip(const std::vector<std::pair<std::string, std::string>>
+				    &files)
+{
+	std::string out;
+	struct cen {
+		std::string name;
+		unsigned crc, size, off;
+	};
+	std::vector<cen> cd;
+	for (auto &e : files) {
+		std::string data;
+		const std::string &v = e.second;
+		if (v.size() >= 4 && v.compare(0, 4, "\x01MEM") == 0) {
+			data = v.substr(4);
+		} else if (!read_any_file(v, data, 512u * 1024u * 1024u)) {
+			continue;
+		}
+		cen c;
+		c.name = e.first;
+		c.crc = crc32_buf(data);
+		c.size = (unsigned)data.size();
+		c.off = (unsigned)out.size();
+		zip32(out, 0x04034b50u);
+		zip16(out, 20);
+		zip16(out, 0x0800);
+		zip16(out, 0);
+		zip16(out, 0);
+		zip16(out, 0);
+		zip32(out, c.crc);
+		zip32(out, c.size);
+		zip32(out, c.size);
+		zip16(out, (unsigned)c.name.size());
+		zip16(out, 0);
+		out += c.name;
+		out += data;
+		cd.push_back(c);
+	}
+	unsigned cdstart = (unsigned)out.size();
+	for (auto &c : cd) {
+		zip32(out, 0x02014b50u);
+		zip16(out, 20);
+		zip16(out, 20);
+		zip16(out, 0x0800);
+		zip16(out, 0);
+		zip16(out, 0);
+		zip16(out, 0);
+		zip32(out, c.crc);
+		zip32(out, c.size);
+		zip32(out, c.size);
+		zip16(out, (unsigned)c.name.size());
+		zip16(out, 0);
+		zip16(out, 0);
+		zip16(out, 0);
+		zip16(out, 0);
+		zip32(out, 0);
+		zip32(out, c.off);
+		out += c.name;
+	}
+	unsigned cdsize = (unsigned)out.size() - cdstart;
+	zip32(out, 0x06054b50u);
+	zip16(out, 0);
+	zip16(out, 0);
+	zip16(out, (unsigned)cd.size());
+	zip16(out, (unsigned)cd.size());
+	zip32(out, cdsize);
+	zip32(out, cdstart);
+	zip16(out, 0);
+	return out;
+}
+
+/* 整个工程包：flow.json + 音乐清单 + 上传的歌 + 引用的本地歌 */
+static std::string music_pack_zip()
+{
+	std::vector<std::pair<std::string, std::string>> fs;
+	fs.push_back({"flow.json", flow_file_path()});
+	fs.push_back({"music.json", "\x01MEM" + music_json(false)});
+
+	std::string pat = music_dir() + "\\*";
+	WIN32_FIND_DATAA fd;
+	HANDLE h = FindFirstFileA(pat.c_str(), &fd);
+	if (h != INVALID_HANDLE_VALUE) {
+		do {
+			if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+				continue;
+			std::string n = fd.cFileName;
+			if (n.empty() || n[0] == '.')
+				continue;
+			size_t nl = n.size();
+			if (nl > 4 && n.compare(nl - 4, 4, ".vol") == 0)
+				continue;
+			fs.push_back({"music/" + n, music_dir() + "\\" + n});
+		} while (FindNextFileA(h, &fd));
+		FindClose(h);
+	}
+	for (auto &m : read_local_db())
+		fs.push_back({"local/" + m.name, m.path});
+	return make_zip(fs);
 }
 
 /* ---------------- PPT 远程翻页（调 PowerPoint 的 COM，路线 3b） ----------------
@@ -2013,6 +2488,34 @@ static void handle_client(SOCKET s)
 				"}";
 			send_response(s, "application/json; charset=utf-8",
 				      j.data(), j.size());
+		} else if (action == "addlocal") {
+			std::string n = add_local_music(param("p"), param("n"));
+			std::string j = n.empty()
+						? "{\"ok\":false}"
+						: "{\"ok\":true,\"name\":\"" +
+							  json_escape(n) + "\"}";
+			send_response(s, "application/json; charset=utf-8",
+				      j.data(), j.size());
+		} else if (action == "localfile") {
+			std::string p = local_path_of(name);
+			std::string data;
+			if (!p.empty() &&
+			    read_any_file(p, data, 400u * 1024u * 1024u)) {
+				std::string ct = music_content_type(p);
+				send_response(s, ct.c_str(), data.data(),
+					      data.size());
+			} else {
+				send_response(s, "text/plain", "no music", 8,
+					      404);
+			}
+		} else if (action == "export") {
+			bool audio = param("audio") == "1";
+			std::string j = music_json(audio);
+			send_response(s, "application/json; charset=utf-8",
+				      j.data(), j.size());
+		} else if (action == "pack") {
+			std::string z = music_pack_zip();
+			send_response(s, "application/zip", z.data(), z.size());
 		} else if (action == "file") {
 			std::string data;
 			if (read_music_file(name, data)) {
