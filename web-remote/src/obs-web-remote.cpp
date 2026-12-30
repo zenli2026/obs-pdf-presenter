@@ -41,7 +41,7 @@
 #include <algorithm>
 
 #define PLUGIN_NAME "obs-web-remote"
-#define PLUGIN_VERSION "1.0.23"
+#define PLUGIN_VERSION "1.0.24"
 
 #define DEFAULT_PORT 8899
 #define THUMB_W 320
@@ -2835,8 +2835,20 @@ static std::string pack_import(const std::string &zipbody)
 							   .c_str()) ==
 					   INVALID_FILE_ATTRIBUTES) {
 					/* 包里没有这个文件，又不在本机：只留名字，后面会显示找不到 */
-					if (!rest.empty())
+					if (!rest.empty() && kind == "local")
 						add_local_music(rest, name);
+				} else if (kind == "local") {
+					/* 音频已经从包里落进音乐目录，
+					   同名的"路径引用"要去掉，否则列表里会重两行 */
+					auto db = read_local_db();
+					for (size_t i = 0; i < db.size(); i++) {
+						if (db[i].name == name) {
+							db.erase(db.begin() +
+								 (long)i);
+							write_local_db(db);
+							break;
+						}
+					}
 				}
 				write_music_vol(name, vol);
 			}
