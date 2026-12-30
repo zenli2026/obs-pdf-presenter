@@ -41,7 +41,7 @@
 #include <algorithm>
 
 #define PLUGIN_NAME "obs-web-remote"
-#define PLUGIN_VERSION "1.0.31"
+#define PLUGIN_VERSION "1.0.32"
 
 #define DEFAULT_PORT 8899
 #define THUMB_W 320
@@ -1284,7 +1284,7 @@ static const char *PAGE_HTML =
 	"var pa=document.getElementById('pa');"
 	"var musSeq=0,musVSeq=-1,musLib=[],musCur='';"
 	"var musGrid=false,musEditMode=false;"
-	"try{musGrid=localStorage.getItem('obsMusGrid')==='1'}catch(e){}";
+	"try{musGrid=localStorage.getItem('obsMusGrid')==='1'}catch(e){}"
 	"function musEntry(n){for(var i=0;i<musLib.length;i++){"
 	"if(musLib[i].name===n)return musLib[i];}return null;}"
 	"var blobCur='';"
