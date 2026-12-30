@@ -38,7 +38,7 @@
 #include <algorithm>
 
 #define PLUGIN_NAME "obs-web-remote"
-#define PLUGIN_VERSION "1.0.16"
+#define PLUGIN_VERSION "1.0.17"
 
 #define DEFAULT_PORT 8899
 #define THUMB_W 320
@@ -652,6 +652,12 @@ static const char *PAGE_HTML =
 	"font:inherit;font-size:14px;font-weight:600;background:#262a30;"
 	"color:#9aa0a6;flex:none;min-width:78px}"
 	"#musList .mrow button.pl{background:#2b2528;color:#8fd18f}"
+	"#musList .mrow .mvol{flex:1 0 100%;display:flex;align-items:center;"
+	"gap:8px;font-size:12px;color:#8b9096;margin-top:2px}"
+	"#musList .mrow .mvol input[type=range]{flex:1;min-width:0;height:30px;"
+	"accent-color:#8fd18f}"
+	"#musList .mrow .mvol b{flex:none;font-size:12px;color:#8fd18f;"
+	"min-width:40px;text-align:right}"
 	".seg .mlist{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}"
 	".seg .mpill{border:0;border-radius:16px;padding:12px 16px;font:inherit;"
 	"font-size:14px;font-weight:600;background:#262a30;color:#8fd18f;"
@@ -1132,10 +1138,23 @@ static const char *PAGE_HTML =
 	"else{bar.hidden=true;}"
 	"renderMusic();lastFlowSig='';"
 	"if(!document.getElementById('flowView').hidden)renderFlow();}"
-	"function musApply(cmd,name){"
+	"var actx=null,gain=null;"
+	"function ensureGain(){"
+	"try{if(!actx){var AC=window.AudioContext||window.webkitAudioContext;"
+	"if(!AC)return false;"
+	"actx=new AC();var src=actx.createMediaElementSource(pa);"
+	"gain=actx.createGain();src.connect(gain);gain.connect(actx.destination);}"
+	"if(actx.state==='suspended')actx.resume();"
+	"return true;}catch(e){return false;}}"
+	"function setVolPct(v){"
+	"var g=Math.max(0,Math.min(200,v||100))/100;"
+	"if(ensureGain()&&gain){gain.gain.value=g;try{pa.volume=1;}catch(e){}}"
+	"else{try{pa.volume=Math.min(1,g);}catch(e){}}}"
+	"function musApply(cmd,name,vol){"
 	"musShow(cmd,name);"
 	"if(!isPC)return;"
 	"if(cmd==='play'&&name){"
+	"setVolPct(vol);"
 	"var s=musSrc(name);"
 	"if(pa.getAttribute('src')!==s){pa.src=s;}"
 	"pa.currentTime=0;"
@@ -1146,9 +1165,12 @@ static const char *PAGE_HTML =
 	"'电脑浏览器拦住了声音：在电脑页面上点一下再试';});"
 	"}else{try{pa.pause();}catch(e){}pa.removeAttribute('src');}}"
 	"function playMusic(nm){"
+	"var v=100;"
+	"for(var i=0;i<musLib.length;i++){if(musLib[i].name===nm)v=musLib[i].vol;}"
 	"fetch('/api/music?action=play&n='+encodeURIComponent(nm))"
 	".then(function(r){return r.json()})"
-	".then(function(j){if(j&&j.seq){musSeq=j.seq;musApply('play',nm);}})"
+	".then(function(j){if(j&&j.seq){musSeq=j.seq;"
+	"musApply('play',nm,(j&&j.vol!=null)?j.vol:v);}})"
 	".catch(function(){});}"
 	"function stopMusic(){"
 	"fetch('/api/music?action=stop').then(function(r){return r.json()})"
@@ -1157,7 +1179,7 @@ static const char *PAGE_HTML =
 	"function musTick(){"
 	"api('/api/music?action=status').then(function(r){return r.json()})"
 	".then(function(j){if(!j)return;"
-	"if(j.seq!==musSeq){musSeq=j.seq;musApply(j.cmd,j.name);}})"
+	"if(j.seq!==musSeq){musSeq=j.seq;musApply(j.cmd,j.name,j.vol);}})"
 	".catch(function(){});}"
 	"setInterval(musTick,700);"
 	"document.getElementById('musStop').onclick=stopMusic;"
@@ -1169,6 +1191,7 @@ static const char *PAGE_HTML =
 	"var h='';"
 	"musLib.forEach(function(m,i){"
 	"var on=(musCur===m.name);"
+	"var vv=(m.vol==null?100:m.vol);"
 	"h+='<div class=\"mrow\"><div class=\"mn\">'+(on?'♪ ':'')+esc(m.name)"
 	"+'</div>';"
 	"h+='<div class=\"msz\">'+fmtSize(m.size)+'</div>';"
@@ -1176,6 +1199,9 @@ static const char *PAGE_HTML =
 	"+'</button>';"
 	"if(isPC){h+='<button data-mren=\"'+i+'\">改名</button>';"
 	"h+='<button data-mrm=\"'+i+'\">删除</button>';}"
+	"h+='<div class=\"mvol\">音量 <input type=\"range\" min=\"0\" max=\"200\""
+	" step=\"5\" value=\"'+vv+'\" data-mvol=\"'+i+'\""
+	" '+(isPC?'':'disabled')+'><b>'+vv+'%</b></div>';"
 	"h+='</div>';});"
 	"box.innerHTML=h;}"
 	"function loadMusic(){return api('/api/music?action=list')"
@@ -1213,6 +1239,18 @@ static const char *PAGE_HTML =
 	".then(function(r){return r.json()})"
 	".then(function(j){if(!j||!j.ok){alert('删除失败');return;}loadMusic();})"
 	".catch(function(){});}});"
+	"document.getElementById('musList').addEventListener('input',function(e){"
+	"var s=e.target.closest('[data-mvol]');if(!s)return;"
+	"var mi=+s.getAttribute('data-mvol');var mm=musLib[mi];if(!mm)return;"
+	"var v=+s.value;mm.vol=v;"
+	"var lab=s.parentNode.querySelector('b');if(lab)lab.textContent=v+'%';"
+	"if(musCur===mm.name)setVolPct(v);});"
+	"document.getElementById('musList').addEventListener('change',function(e){"
+	"var s=e.target.closest('[data-mvol]');if(!s||!isPC)return;"
+	"var mi=+s.getAttribute('data-mvol');var mm=musLib[mi];if(!mm)return;"
+	"fetch('/api/music?action=vol&n='+encodeURIComponent(mm.name)+"
+	"'&v='+mm.vol).then(function(r){return r.json()})"
+	".then(function(j){if(j&&j.vol!=null)mm.vol=j.vol;}).catch(function(){});});"
 	"function readAsB64(blob){return new Promise(function(res,rej){"
 	"var rd=new FileReader();rd.onload=function(){"
 	"var s=String(rd.result||'');res(s.slice(s.indexOf(',')+1));};"
@@ -1225,7 +1263,12 @@ static const char *PAGE_HTML =
 	"document.getElementById('musFile').click();};"
 	"document.getElementById('musFile').onchange=function(e){"
 	"var f=e.target.files&&e.target.files[0];if(!f)return;"
-	"fetch('/api/music?n='+encodeURIComponent(f.name),{method:'POST',body:f})"
+	"var vv=prompt('这首歌的音量（0~200，100=原始音量）：','100');"
+	"if(vv===null){e.target.value='';return;}"
+	"vv=parseInt(vv,10);if(isNaN(vv))vv=100;"
+	"vv=Math.max(0,Math.min(200,vv));"
+	"fetch('/api/music?n='+encodeURIComponent(f.name)+'&v='+vv,"
+	"{method:'POST',body:f})"
 	".then(function(r){return r.json()})"
 	".then(function(j){if(!j||!j.ok){alert('上传失败');return;}loadMusic();})"
 	".catch(function(){alert('上传失败，确认 OBS 还开着')});"
@@ -1236,7 +1279,8 @@ static const char *PAGE_HTML =
 	"return fetch('/api/music?action=file&n='+encodeURIComponent(m.name))"
 	".then(function(r){return r.blob()})"
 	".then(function(b){return readAsB64(b)})"
-	".then(function(d){return {name:m.name,data:d};});});"
+	".then(function(d){return {name:m.name,vol:(m.vol==null?100:m.vol),"
+	"data:d};});});"
 	"Promise.all(jobs).then(function(arr){"
 	"var out=JSON.stringify({kind:'obs-web-remote-music',version:1,"
 	"items:arr});var bl=new Blob([out],{type:'application/json'});"
@@ -1256,7 +1300,8 @@ static const char *PAGE_HTML =
 	"var chain=Promise.resolve();"
 	"arr.forEach(function(it){chain=chain.then(function(){"
 	"var bl=b64ToBlob(it.data);"
-	"return fetch('/api/music?n='+encodeURIComponent(it.name),"
+	"return fetch('/api/music?n='+encodeURIComponent(it.name)"
+	"+(it.vol!=null?'&v='+it.vol:'')+"
 	"{method:'POST',body:bl});});});"
 	"chain.then(function(){loadMusic();alert('已导入 '+arr.length+' 首');})"
 	".catch(function(){alert('导入失败');});};"
@@ -1487,16 +1532,20 @@ static std::string music_content_type(const std::string &name)
 }
 
 /* 播放指令：seq 一变，电脑端页面就执行一次 play/stop */
+static int read_music_vol(const std::string &name);
+
 static std::mutex g_play_mtx;
 static int g_play_seq = 0;
 static std::string g_play_cmd = "stop";
 static std::string g_play_name;
+static int g_play_vol = 100;
 
 static std::string play_state_json()
 {
 	std::lock_guard<std::mutex> lk(g_play_mtx);
 	return "{\"seq\":" + std::to_string(g_play_seq) + ",\"cmd\":\"" +
-	       g_play_cmd + "\",\"name\":\"" + g_play_name + "\"}";
+	       g_play_cmd + "\",\"name\":\"" + g_play_name + "\",\"vol\":" +
+	       std::to_string(g_play_vol) + "}";
 }
 
 static void set_play_state(const std::string &cmd, const std::string &name)
@@ -1504,9 +1553,10 @@ static void set_play_state(const std::string &cmd, const std::string &name)
 	std::lock_guard<std::mutex> lk(g_play_mtx);
 	g_play_cmd = cmd == "play" ? "play" : "stop";
 	g_play_name = g_play_cmd == "play" ? sanitize_music_name(name) : "";
+	g_play_vol = g_play_cmd == "play" ? read_music_vol(g_play_name) : 100;
 	g_play_seq++;
-	blog(LOG_INFO, "[web-remote] 配乐指令：%s %s", g_play_cmd.c_str(),
-	     g_play_name.c_str());
+	blog(LOG_INFO, "[web-remote] 配乐指令：%s %s (音量 %d%%)",
+	     g_play_cmd.c_str(), g_play_name.c_str(), g_play_vol);
 }
 
 /* 上传：把请求体原样写成 music\<name>；同名覆盖 */
@@ -1547,6 +1597,8 @@ static bool read_music_file(const std::string &name, std::string &out)
 }
 
 /* 音乐库列表：music 目录下所有文件 */
+static int read_music_vol(const std::string &name);
+
 static std::string list_music_json()
 {
 	std::string pat = music_dir() + "\\*";
@@ -1561,13 +1613,18 @@ static std::string list_music_json()
 			std::string n = fd.cFileName;
 			if (n.empty() || n[0] == '.')
 				continue;
+			/* 音量边车文件 .vol 不算音乐 */
+			size_t nl = n.size();
+			if (nl > 4 && n.compare(nl - 4, 4, ".vol") == 0)
+				continue;
 			if (!first)
 				out += ",";
 			first = false;
 			long long sz = ((long long)fd.nFileSizeHigh << 32) |
 				       (long long)fd.nFileSizeLow;
 			out += "{\"name\":\"" + json_escape(n) + "\",\"size\":" +
-			       std::to_string(sz) + "}";
+			       std::to_string(sz) + ",\"vol\":" +
+			       std::to_string(read_music_vol(n)) + "}";
 		} while (FindNextFileA(h, &fd));
 		FindClose(h);
 	}
@@ -1580,7 +1637,10 @@ static bool delete_music_file(const std::string &name)
 	std::string n = sanitize_music_name(name);
 	if (n.empty())
 		return false;
-	return DeleteFileA((music_dir() + "\\" + n).c_str()) != 0;
+	std::string dir = music_dir();
+	bool ok = DeleteFileA((dir + "\\" + n).c_str()) != 0;
+	DeleteFileA((dir + "\\" + n + ".vol").c_str());
+	return ok;
 }
 
 static bool rename_music_file(const std::string &from, const std::string &to)
@@ -1590,8 +1650,61 @@ static bool rename_music_file(const std::string &from, const std::string &to)
 	if (a.empty() || b.empty() || b.find('.') == std::string::npos)
 		return false;
 	std::string dir = music_dir();
-	return MoveFileExA((dir + "\\" + a).c_str(), (dir + "\\" + b).c_str(),
-			   MOVEFILE_REPLACE_EXISTING) != 0;
+	bool ok = MoveFileExA((dir + "\\" + a).c_str(),
+			      (dir + "\\" + b).c_str(),
+			      MOVEFILE_REPLACE_EXISTING) != 0;
+	if (ok)
+		MoveFileExA((dir + "\\" + a + ".vol").c_str(),
+			    (dir + "\\" + b + ".vol").c_str(),
+			    MOVEFILE_REPLACE_EXISTING);
+	return ok;
+}
+
+/* 每首歌的音量（百分比 0~200）存在同目录的 "<文件名>.vol" 纯文本里，
+   这样不用解析 JSON，改名/删除时顺手处理同名 .vol 即可 */
+static int read_music_vol(const std::string &name)
+{
+	std::string n = sanitize_music_name(name);
+	if (n.empty())
+		return 100;
+	std::string path = music_dir() + "\\" + n + ".vol";
+	FILE *f = fopen(path.c_str(), "rb");
+	if (!f)
+		return 100;
+	char buf[32] = {};
+	size_t got = fread(buf, 1, sizeof(buf) - 1, f);
+	fclose(f);
+	if (!got)
+		return 100;
+	int v = atoi(buf);
+	if (v < 0)
+		v = 0;
+	if (v > 200)
+		v = 200;
+	return v;
+}
+
+static bool write_music_vol(const std::string &name, int vol)
+{
+	std::string n = sanitize_music_name(name);
+	if (n.empty())
+		return false;
+	if (vol < 0)
+		vol = 0;
+	if (vol > 200)
+		vol = 200;
+	std::string path = music_dir() + "\\" + n + ".vol";
+	if (vol == 100) {
+		DeleteFileA(path.c_str());
+		return true;
+	}
+	FILE *f = fopen(path.c_str(), "wb");
+	if (!f)
+		return false;
+	std::string s = std::to_string(vol);
+	bool ok = fwrite(s.data(), 1, s.size(), f) == s.size();
+	fclose(f);
+	return ok;
 }
 
 /* ---------------- PPT 远程翻页（调 PowerPoint 的 COM，路线 3b） ----------------
@@ -1859,9 +1972,26 @@ static void handle_client(SOCKET s)
 		std::string name = param("n");
 		if (method == "POST") {
 			bool ok = save_music_file(name, body);
+			std::string vs = param("v");
+			if (ok && !vs.empty())
+				write_music_vol(name, atoi(vs.c_str()));
 			std::string j = ok ? "{\"ok\":true,\"name\":\"" +
-						    sanitize_music_name(name) + "\"}"
+						    sanitize_music_name(name) +
+						    "\",\"vol\":" +
+						    std::to_string(
+							    read_music_vol(name)) +
+						    "}"
 					   : "{\"ok\":false}";
+			send_response(s, "application/json; charset=utf-8",
+				      j.data(), j.size());
+		} else if (action == "vol") {
+			std::string vs = param("v");
+			bool ok = !vs.empty() &&
+				  write_music_vol(name, atoi(vs.c_str()));
+			std::string j =
+				"{\"ok\":" + std::string(ok ? "true" : "false") +
+				",\"vol\":" + std::to_string(read_music_vol(name)) +
+				"}";
 			send_response(s, "application/json; charset=utf-8",
 				      j.data(), j.size());
 		} else if (action == "file") {
