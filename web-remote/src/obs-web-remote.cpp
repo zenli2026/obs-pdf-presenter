@@ -38,7 +38,7 @@
 #include <algorithm>
 
 #define PLUGIN_NAME "obs-web-remote"
-#define PLUGIN_VERSION "1.0.13"
+#define PLUGIN_VERSION "1.0.14"
 
 #define DEFAULT_PORT 8899
 #define THUMB_W 320
@@ -619,6 +619,25 @@ static const char *PAGE_HTML =
 	".seg .bd img{width:100%;max-width:200px;border-radius:6px;margin-bottom:6px;"
 	"display:block;background:#000}"
 	"#flowSave{background:#2e9e5b;color:#fff}"
+	"#musBar{display:flex;align-items:center;gap:8px;background:#2b2528;"
+	"color:#ffb4b4;border-radius:10px;padding:8px 12px;margin-bottom:10px;"
+	"font-size:13px}"
+	"#musBar .t{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;"
+	"white-space:nowrap}"
+	"#musStop{border:0;border-radius:16px;padding:6px 12px;font:inherit;"
+	"font-size:12px;background:#3a3f46;color:#e8eaed;flex:none}"
+	".seg .mu{display:inline-block;font-size:11px;color:#8fd18f;"
+	"margin-left:6px;font-weight:400;max-width:100%;overflow:hidden;"
+	"text-overflow:ellipsis;white-space:nowrap;vertical-align:bottom}"
+	"#flowRows .frow{flex-wrap:wrap}"
+	"#flowRows .mline{flex:1 0 100%;display:flex;align-items:center;gap:6px;"
+	"padding-left:30px;margin-top:-2px;font-size:12px;color:#8b9096;"
+	"min-width:0}"
+	"#flowRows .mline .mn{flex:1;min-width:0;overflow:hidden;"
+	"text-overflow:ellipsis;white-space:nowrap;color:#8fd18f}"
+	"#flowRows .mline button{border:0;border-radius:14px;padding:5px 10px;"
+	"font:inherit;font-size:11px;background:#262a30;color:#9aa0a6;flex:none}"
+	"#flowRows .mline button.on{background:#2b2528;color:#8fd18f}"
 	".seg{display:flex;gap:8px;align-items:stretch;margin-bottom:8px}"
 	".seg .tm{flex:none;width:50px;text-align:right;font-size:12px;"
 	"color:#8b9096;padding-top:14px;font-variant-numeric:tabular-nums}"
@@ -727,6 +746,8 @@ static const char *PAGE_HTML =
 	"<div id=\"flowBar\"><span id=\"flowTitle\"></span>"
 	"<button id=\"flowEdit\">编辑</button></div>"
 	"<div id=\"flowList\"></div>"
+	"<div id=\"musBar\" hidden><span>♪</span><span class=\"t\"></span>"
+	"<button id=\"musStop\">停止音乐</button></div>"
 	"<div id=\"flowEditor\" hidden><div id=\"flowRows\"></div>"
 	"<div class=\"frow\"><button id=\"flowAdd\">＋ 添加环节</button>"
 	"<button id=\"flowSave\">保存</button>"
@@ -745,12 +766,16 @@ static const char *PAGE_HTML =
 	"这里就能直接遥控翻页<br>不抢窗口焦点，OBS 画面切走也照样能用</div>"
 	"</div>"
 	"<button id=\"fabPpt\" hidden>外部PPT：关</button>"
+	"<audio id=\"pa\" preload=\"auto\"></audio>"
+	"<input type=\"file\" id=\"musFile\" accept=\"audio/*\" hidden>"
 	"<div id=\"sheet\"><h3><b id=\"sheetTitle\">场景</b>"
 	"<span id=\"sheetClose\">关闭</span></h3><div id=\"rows\"></div></div>"
 	"<div id=\"keybar\"><button id=\"kL\">◀ 左<span class=\"lbl\">上一页</span>"
 	"</button><button id=\"kR\">右 ▶<span class=\"lbl\">下一页</span>"
 	"</button></div><script>"
 	"var state=null,openScene=null,showThumb=false,lastSig='',lastThumb=null;"
+	"var isPC=!/Android|iPhone|iPad|iPod|Mobile|HarmonyOS|Windows Phone/i"
+	".test(navigator.userAgent);var isPhone=!isPC;var musTarget=-1;"
 	"function api(p){return fetch(p,{cache:'no-store'}).then(function(r){"
 	"if(!r.ok)throw 0;return r;})}"
 	"function esc(s){return s.replace(/[&<>\\\"]/g,function(c){return"
@@ -899,7 +924,8 @@ static const char *PAGE_HTML =
 	"h+='<div class=\"ln\"></div><div class=\"bd\">';"
 	"if(showThumb&&sc)h+='<img data-ft=\"'+i+'\" src=\"'+thumbSrc(sc)"
 	"+'\" loading=\"lazy\">';"
-	"h+='<div class=\"nm\">'+esc(it.n||('环节 '+(i+1)))+'</div>';"
+	"h+='<div class=\"nm\">'+esc(it.n||('环节 '+(i+1)))"
+	"+(it.a?'<span class=\"mu\">♪ '+esc(it.a)+'</span>':'')+'</div>';"
 	"h+=sc?('<div class=\"sc\">场景：<b>'+esc(sc)+'</b>'"
 	"+(live?' ● 输出中':'')+'</div>'):'<div class=\"sc\">未关联场景</div>';"
 	"h+='</div></div>';"
@@ -912,6 +938,10 @@ static const char *PAGE_HTML =
 	"var it=(flow.items||[])[idx];if(!it)return;"
 	"if(!it.s){alert('这个环节还没关联场景');return;}"
 	"flowActive=idx;saveActive();updateFlowLive();"
+	"if(it.a){fetch('/api/music?action=play&n='+encodeURIComponent(it.a))"
+	".then(function(r){return r.json()})"
+	".then(function(j){if(j&&j.seq){musSeq=j.seq;musApply('play',it.a);}})"
+	".catch(function(){});}"
 	"api('/api/scene?name='+encodeURIComponent(it.s)).then(function(){"
 	"if(state){state.scenes.forEach(function(x){x.current=(x.name===it.s)});"
 	"state.current=it.s;}"
@@ -928,7 +958,14 @@ static const char *PAGE_HTML =
 	"h+='<select data-i=\"'+i+'\" data-f=\"s\"><option value=\"\">（不关联）</option>';"
 	"names.forEach(function(nm){h+='<option value=\"'+esc(nm)+'\"'"
 	"+(nm===it.s?' selected':'')+'>'+esc(nm)+'</option>'});"
-	"h+='</select><button class=\"del\" data-del=\"'+i+'\">×</button></div>';"
+	"h+='</select><button class=\"del\" data-del=\"'+i+'\">×</button>';"
+	"if(!isPhone){"
+	"h+='<div class=\"mline\"><button class=\"on\" data-mus=\"'+i+'\">♪ '"
+	"+(it.a?'更换音乐':'插入音乐')+'</button>';"
+	"if(it.a){h+='<span class=\"mn\">'+esc(it.a)+'</span>';"
+	"h+='<button data-musx=\"'+i+'\">删除</button>';}"
+	"h+='</div>';}"
+	"h+='</div>';"
 	"});"
 	"box.innerHTML=h;"
 	"Array.prototype.forEach.call(box.children,function(r,i){"
@@ -949,9 +986,15 @@ static const char *PAGE_HTML =
 	"document.getElementById('flowRows').addEventListener('input',syncDraft);"
 	"document.getElementById('flowRows').addEventListener('change',syncDraft);"
 	"document.getElementById('flowRows').addEventListener('click',function(e){"
-	"var b=e.target.closest('[data-del]');if(!b)return;"
-	"flowDraft.splice(+b.getAttribute('data-del'),1);"
-	"flowActive=-1;saveActive();renderEditor();});"
+	"var b=e.target.closest('[data-del]');"
+	"if(b){flowDraft.splice(+b.getAttribute('data-del'),1);"
+	"flowActive=-1;saveActive();renderEditor();return;}"
+	"var mb=e.target.closest('[data-mus]');"
+	"if(mb){musTarget=+mb.getAttribute('data-mus');"
+	"document.getElementById('musFile').click();return;}"
+	"var mx=e.target.closest('[data-musx]');"
+	"if(mx){var mi=+mx.getAttribute('data-musx');"
+	"if(flowDraft[mi])flowDraft[mi].a='';renderEditor();}});"
 	"document.getElementById('flowRows').addEventListener('pointerdown',function(e){"
 	"var g=e.target.closest('[data-grip]');if(!g)return;"
 	"var rows=document.getElementById('flowRows').children;"
@@ -982,7 +1025,7 @@ static const char *PAGE_HTML =
 	"function openEditor(){"
 	"flowEditing=true;"
 	"flowDraft=(flow.items||[]).map(function(x){"
-	"return {t:x.t||'',n:x.n||'',s:x.s||''}});"
+	"return {t:x.t||'',n:x.n||'',s:x.s||'',a:x.a||''}});"
 	"document.getElementById('flowEditor').hidden=false;"
 	"document.getElementById('flowEdit').textContent='取消';renderEditor();}"
 	"function closeEditor(){flowEditing=false;"
@@ -1019,10 +1062,53 @@ static const char *PAGE_HTML =
 	"var arr=(j&&j.items)?j.items:(Array.isArray(j)?j:null);"
 	"if(!arr)throw 0;"
 	"flowDraft=arr.map(function(x){return {t:(x&&x.t)||'',"
-	"n:(x&&x.n)||'',s:(x&&x.s)||''}});"
+	"n:(x&&x.n)||'',s:(x&&x.s)||'',a:(x&&x.a)||''}});"
 	"flowActive=-1;saveActive();"
 	"renderEditor();}catch(err){alert('这个文件不是有效的流程 JSON')}};"
 	"rd.readAsText(f);e.target.value='';};"
+	"var pa=document.getElementById('pa');"
+	"var musSeq=0;"
+	"function musSrc(n){return '/api/music?action=file&n='+encodeURIComponent(n)}"
+	"function musShow(cmd,name){"
+	"var bar=document.getElementById('musBar');"
+	"if(cmd==='play'&&name){bar.hidden=false;"
+	"bar.querySelector('.t').textContent='正在播放：'+name;}"
+	"else{bar.hidden=true;}}"
+	"function musApply(cmd,name){"
+	"musShow(cmd,name);"
+	"if(!isPC)return;"
+	"if(cmd==='play'&&name){"
+	"var s=musSrc(name);"
+	"if(pa.getAttribute('src')!==s){pa.src=s;}"
+	"pa.currentTime=0;"
+	"var p=pa.play();"
+	"if(p&&p.catch)p.catch(function(){"
+	"var bar=document.getElementById('musBar');bar.hidden=false;"
+	"bar.querySelector('.t').textContent="
+	"'电脑浏览器拦住了声音：在电脑页面上点一下，再点环节重试';});"
+	"}else{try{pa.pause();}catch(e){}pa.removeAttribute('src');}}"
+	"function musTick(){"
+	"api('/api/music?action=status').then(function(r){return r.json()})"
+	".then(function(j){if(!j)return;"
+	"if(j.seq!==musSeq){musSeq=j.seq;musApply(j.cmd,j.name);}})"
+	".catch(function(){});}"
+	"setInterval(musTick,700);"
+	"document.getElementById('musStop').onclick=function(){"
+	"fetch('/api/music?action=stop').then(function(r){return r.json()})"
+	".then(function(j){if(j&&j.seq){musSeq=j.seq;musApply('stop','');}})"
+	".catch(function(){});};"
+	"document.getElementById('musFile').onchange=function(e){"
+	"var f=e.target.files&&e.target.files[0];if(!f)return;"
+	"var idx=musTarget;var nm=f.name;"
+	"fetch('/api/music?n='+encodeURIComponent(nm),{method:'POST',body:f})"
+	".then(function(r){return r.json()})"
+	".then(function(j){if(!j||!j.ok){alert('音乐上传失败');return;}"
+	"if(flowDraft[idx]){flowDraft[idx].a=j.name||nm;renderEditor();}})"
+	".catch(function(){alert('音乐上传失败，确认 OBS 还开着')});"
+	"e.target.value='';};"
+	"if(isPC){document.addEventListener('pointerdown',function(){"
+	"if(pa.paused&&pa.getAttribute('src')){var p=pa.play();"
+	"if(p&&p.catch)p.catch(function(){});}},{passive:true});}"
 	"function pptShow(j){"
 	"var s=document.getElementById('pptState');"
 	"if(typeof pptExt!=='undefined'&&!pptExt){"
@@ -1105,7 +1191,7 @@ static const char *PAGE_HTML =
 	".then(function(j){state=j;render();"
 	"if(!document.getElementById('flowView').hidden)renderFlow();"
 	"}).catch(function(){})}"
-	"syncPptExt();loadFlow();tick();setInterval(tick,1500);"
+	"syncPptExt();loadFlow();musTick();tick();setInterval(tick,1500);"
 	"</script></body></html>";
 
 static void send_all(SOCKET s, const void *data, size_t len)
@@ -1140,7 +1226,7 @@ static void send_response(SOCKET s, const char *type,
 
 /* 存到 %APPDATA%\obs-studio\plugin_config\obs-web-remote\flow.json，
    页面 POST 什么 JSON 就原样存什么，服务端不解析、只负责落盘与回读 */
-static std::string flow_file_path()
+static std::string config_dir()
 {
 	const char *appdata = getenv("APPDATA");
 	std::string base =
@@ -1149,7 +1235,12 @@ static std::string flow_file_path()
 	CreateDirectoryA(base.c_str(), nullptr);
 	base += "\\obs-web-remote";
 	CreateDirectoryA(base.c_str(), nullptr);
-	return base + "\\flow.json";
+	return base;
+}
+
+static std::string flow_file_path()
+{
+	return config_dir() + "\\flow.json";
 }
 
 static std::string read_flow_file()
@@ -1180,6 +1271,119 @@ static bool write_flow_file(const std::string &data)
 	bool ok = fwrite(data.data(), 1, data.size(), f) == data.size();
 	fclose(f);
 	return ok;
+}
+
+/* ---------------- 流程配乐（音乐库 + 播放指令广播） ----------------
+   音乐文件存在 %APPDATA%\obs-studio\plugin_config\obs-web-remote\music\ 里，
+   只有电脑端（PC 浏览器）能上传和真正播放；手机端只能发播放/停止指令，
+   由电脑端页面收到指令后在电脑上出声，手机自己不出声。 */
+
+static std::string music_dir()
+{
+	std::string d = config_dir() + "\\music";
+	CreateDirectoryA(d.c_str(), nullptr);
+	return d;
+}
+
+static std::string sanitize_music_name(const std::string &raw)
+{
+	std::string n = raw;
+	for (auto &c : n) {
+		if (c == '\\' || c == '/' || c == ':' || c == '*' || c == '?' ||
+		    c == '"' || c == '<' || c == '>' || c == '|' ||
+		    c == '\r' || c == '\n')
+			c = '_';
+	}
+	/* 去掉开头结尾的空格与点，防止路径穿越 */
+	size_t a = 0, b = n.size();
+	while (a < b && (n[a] == ' ' || n[a] == '.'))
+		a++;
+	while (b > a && (n[b - 1] == ' ' || n[b - 1] == '.'))
+		b--;
+	n = n.substr(a, b - a);
+	if (n.size() > 120)
+		n = n.substr(0, 120);
+	return n;
+}
+
+static std::string music_content_type(const std::string &name)
+{
+	std::string lower = name;
+	for (auto &c : lower) {
+		if (c >= 'A' && c <= 'Z')
+			c = (char)(c - 'A' + 'a');
+	}
+	auto ends = [&](const char *ext) {
+		size_t l = strlen(ext);
+		return lower.size() > l &&
+		       lower.compare(lower.size() - l, l, ext) == 0;
+	};
+	if (ends(".mp3")) return "audio/mpeg";
+	if (ends(".m4a") || ends(".aac")) return "audio/mp4";
+	if (ends(".wav")) return "audio/wav";
+	if (ends(".ogg") || ends(".oga")) return "audio/ogg";
+	if (ends(".flac")) return "audio/flac";
+	return "application/octet-stream";
+}
+
+/* 播放指令：seq 一变，电脑端页面就执行一次 play/stop */
+static std::mutex g_play_mtx;
+static int g_play_seq = 0;
+static std::string g_play_cmd = "stop";
+static std::string g_play_name;
+
+static std::string play_state_json()
+{
+	std::lock_guard<std::mutex> lk(g_play_mtx);
+	return "{\"seq\":" + std::to_string(g_play_seq) + ",\"cmd\":\"" +
+	       g_play_cmd + "\",\"name\":\"" + g_play_name + "\"}";
+}
+
+static void set_play_state(const std::string &cmd, const std::string &name)
+{
+	std::lock_guard<std::mutex> lk(g_play_mtx);
+	g_play_cmd = cmd == "play" ? "play" : "stop";
+	g_play_name = g_play_cmd == "play" ? sanitize_music_name(name) : "";
+	g_play_seq++;
+	blog(LOG_INFO, "[web-remote] 配乐指令：%s %s", g_play_cmd.c_str(),
+	     g_play_name.c_str());
+}
+
+/* 上传：把请求体原样写成 music\<name>；同名覆盖 */
+static bool save_music_file(const std::string &name, const std::string &body)
+{
+	std::string n = sanitize_music_name(name);
+	if (n.empty() || n.find('.') == std::string::npos || body.empty())
+		return false;
+	if (body.size() > 64u * 1024u * 1024u)
+		return false;
+	std::string path = music_dir() + "\\" + n;
+	FILE *f = fopen(path.c_str(), "wb");
+	if (!f)
+		return false;
+	bool ok = fwrite(body.data(), 1, body.size(), f) == body.size();
+	fclose(f);
+	if (ok)
+		blog(LOG_INFO, "[web-remote] 音乐已上传：%s (%zu 字节)",
+		     n.c_str(), body.size());
+	return ok;
+}
+
+static bool read_music_file(const std::string &name, std::string &out)
+{
+	std::string n = sanitize_music_name(name);
+	if (n.empty())
+		return false;
+	std::string path = music_dir() + "\\" + n;
+	FILE *f = fopen(path.c_str(), "rb");
+	if (!f)
+		return false;
+	char buf[8192];
+	size_t got;
+	while ((got = fread(buf, 1, sizeof(buf), f)) > 0)
+		out.append(buf, got);
+	fclose(f);
+	return !out.empty();
 }
 
 /* ---------------- PPT 远程翻页（调 PowerPoint 的 COM，路线 3b） ----------------
@@ -1344,15 +1548,25 @@ static void handle_client(SOCKET s)
 	std::string method = req.substr(0, sp1);
 	std::string url = req.substr(sp1 + 1, sp2 - sp1 - 1);
 
-	/* POST 的话还要把 body 读全 */
+	/* 拆分路径与查询串 */
+	std::string path = url, query;
+	size_t qm = url.find('?');
+	if (qm != std::string::npos) {
+		path = url.substr(0, qm);
+		query = url.substr(qm + 1);
+	}
+
+	/* POST 的话还要把 body 读全（上传音乐放宽到 64MB） */
 	std::string body;
 	if (method == "POST") {
+		size_t limit = path == "/api/music" ? 64u * 1024u * 1024u
+						   : 256u * 1024u;
 		size_t hdrEnd = req.find("\r\n\r\n");
 		if (hdrEnd != std::string::npos) {
 			body = req.substr(hdrEnd + 4);
 			size_t want = header_content_length(req);
-			if (want > 256 * 1024)
-				want = 256 * 1024;
+			if (want > limit)
+				want = limit;
 			while (body.size() < want) {
 				int n = recv(s, buf, sizeof(buf), 0);
 				if (n <= 0)
@@ -1360,14 +1574,6 @@ static void handle_client(SOCKET s)
 				body.append(buf, (size_t)n);
 			}
 		}
-	}
-
-	/* 拆分路径与查询串 */
-	std::string path = url, query;
-	size_t qm = url.find('?');
-	if (qm != std::string::npos) {
-		path = url.substr(0, qm);
-		query = url.substr(qm + 1);
 	}
 
 	auto param = [&](const char *key) -> std::string {
@@ -1440,6 +1646,41 @@ static void handle_client(SOCKET s)
 			action.empty() ? std::string("status") : action, slide);
 		send_response(s, "application/json; charset=utf-8", j.data(),
 			      j.size());
+	} else if (path == "/api/music") {
+		std::string action = param("action");
+		std::string name = param("n");
+		if (method == "POST") {
+			bool ok = save_music_file(name, body);
+			std::string j = ok ? "{\"ok\":true,\"name\":\"" +
+						    sanitize_music_name(name) + "\"}"
+					   : "{\"ok\":false}";
+			send_response(s, "application/json; charset=utf-8",
+				      j.data(), j.size());
+		} else if (action == "file") {
+			std::string data;
+			if (read_music_file(name, data)) {
+				std::string ct = music_content_type(name);
+				send_response(s, ct.c_str(), data.data(),
+					      data.size());
+			} else {
+				send_response(s, "text/plain", "no music", 8,
+					      404);
+			}
+		} else if (action == "play") {
+			set_play_state("play", name);
+			std::string j = play_state_json();
+			send_response(s, "application/json; charset=utf-8",
+				      j.data(), j.size());
+		} else if (action == "stop") {
+			set_play_state("stop", "");
+			std::string j = play_state_json();
+			send_response(s, "application/json; charset=utf-8",
+				      j.data(), j.size());
+		} else {
+			std::string j = play_state_json();
+			send_response(s, "application/json; charset=utf-8",
+				      j.data(), j.size());
+		}
 	} else if (path == "/api/thumb") {
 		std::string scene = param("scene");
 		thumb_req r;
