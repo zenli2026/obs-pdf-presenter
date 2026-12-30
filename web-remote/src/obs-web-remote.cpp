@@ -38,7 +38,7 @@
 #include <algorithm>
 
 #define PLUGIN_NAME "obs-web-remote"
-#define PLUGIN_VERSION "1.0.11"
+#define PLUGIN_VERSION "1.0.12"
 
 #define DEFAULT_PORT 8899
 #define THUMB_W 320
@@ -1058,14 +1058,17 @@ static const char *PAGE_HTML =
 	"try{pptExt=localStorage.getItem('obsPptExt')==='1'}catch(e){pptExt=false}"
 	"function syncPptExt(){"
 	"document.getElementById('pptExt').checked=pptExt;"
-	"document.getElementById('pptHint').innerHTML=pptExt?"
-	"'当前控制：<b>外部 PowerPoint</b>（需按 F5 放映）<br>不抢窗口焦点，OBS 画面切走也照样能用':"
-	"'当前控制：<b>OBS 内置演示源</b>（PDF/PPT 播放器）<br>勾选上面的「外部PPT」就切换去控外面的 PowerPoint';"
+	"var hint='';"
+	"if(pptExt){hint='当前控制：<b>外部 PowerPoint</b>（需按 F5 放映）"
+	"<br>不抢窗口焦点，OBS 画面切走也照样能用';}"
+	"else{hint='当前控制：<b>OBS 内置演示源</b>（PDF/PPT 播放器）"
+	"<br>勾选上面的「外部PPT」就切去控外面的 PowerPoint';}"
+	"document.getElementById('pptHint').innerHTML=hint;"
 	"pptShow(null);}"
 	"document.getElementById('pptExt').onchange=function(e){"
 	"pptExt=e.target.checked;"
 	"try{localStorage.setItem('obsPptExt',pptExt?'1':'0')}catch(err){}"
-	"syncPptExt();if(pptExt)pptLast=0;}"
+	"syncPptExt();if(pptExt)pptLast=0;};"
 	"document.getElementById('pptBack').onclick=function(){"
 	"showTab(backTab==='ppt'?'scenes':backTab);};"
 	"function showTab(t){"
